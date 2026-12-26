@@ -1,0 +1,192 @@
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from bot.catalogue.db import CatalogueDB
+from bot.catalogue.enricher import MetadataEnricher
+from bot.catalogue.organizer import MediaCategorizer
+from bot.catalogue.scanner import HistoryScanner
+from bot.catalogue.task import catalogue_history
+from bot.config import Config
+from bot.state import CANCELLATIONS
+
+
+async def _async_iter(items):
+    for item in items:
+        yield item
+
+
+def _make_video_msg(msg_id, text="", reply_to=None, file_name="clip.mp4", ts=1700000000):
+    attr = SimpleNamespace(file_name=file_name)
+    video = SimpleNamespace(id=msg_id * 10, attributes=[attr])
+    return SimpleNamespace(
+        id=msg_id,
+        message=text,
+        date=datetime.fromtimestamp(ts, tz=timezone.utc),
+        reply_to_msg_id=reply_to,
+        video=video,
+        audio=None,
+        document=None,
+    )
+
+
+def _make_text_msg(msg_id, text, ts=1700000000):
+    return SimpleNamespace(
+        id=msg_id,
+        message=text,
+        date=datetime.fromtimestamp(ts, tz=timezone.utc),
+        reply_to_msg_id=None,
+        video=None,
+        audio=None,
+        document=None,
+    )
+
+
+def test_catalogue_db_upsert_and_stats(tmp_path):
+    db = CatalogueDB(tmp_path / "cat.db")
+    db.upsert_media_item(
+        {
+            "chat_id": 100,
+            "media_message_id": 10,
+            "file_name": "vid.mp4",
+            "media_type": "video",
+            "post_text": "Cool clip",
+            "source_url": "https://example.com/1",
+            "link_match_method": "reply",
+        }
+    )
+    # Idempotent upsert
+    db.upsert_media_item(
+        {
+            "chat_id": 100,
+            "media_message_id": 10,
+            "media_type": "video",
+            "post_text": "Cool clip",
+        }
+    )
+    stats = db.get_summary_stats(100)
+    assert stats["total"] == 1
+    assert stats["linked"] == 1
+
+    db.save_run_checkpoint("run1", 100, 10, "completed", 1, 1, 0, finished=True)
+    latest = db.get_latest_run(100)
+    assert latest["last_message_id"] == 10
+
+
+@pytest.mark.asyncio
+async def test_scanner_correlates_reply_caption_proximity_and_split(tmp_path):
+    db = CatalogueDB(tmp_path / "cat.db")
+    scanner = HistoryScanner(Config())
+
+    messages = [
+        _make_text_msg(1, "https://example.com/reply_vid", ts=1700000000),
+        _make_video_msg(2, "✅ Reply Video", reply_to=1, file_name="reply.mp4", ts=1700000010),
+        _make_video_msg(3, "Check https://example.com/caption_vid", file_name="cap.mp4", ts=1700000020),
+        _make_text_msg(4, "https://example.com/prox_vid", ts=1700000100),
+        _make_video_msg(5, "✅ Prox Video (part 1/2)", file_name="prox_part001.mp4", ts=1700000120),
+        _make_video_msg(6, "✅ Prox Video (part 2/2)", file_name="prox_part002.mp4", ts=1700000125),
+    ]
+
+    stats = await scanner.scan_messages(100, db, _async_iter(messages), run_id="r1")
+    assert stats["scanned"] == 4
+    assert stats["linked"] == 4
+
+    pending = db.get_pending_metadata_items(100)
+    by_id = {p["media_message_id"]: p for p in pending}
+    assert by_id[2]["link_match_method"] == "reply"
+    assert by_id[3]["link_match_method"] == "caption"
+    assert by_id[5]["link_match_method"] == "proximity"
+    assert by_id[5]["split_group_id"] == by_id[6]["split_group_id"]
+
+
+@pytest.mark.asyncio
+async def test_enricher_deduplicates_urls_and_handles_unavailable(tmp_path):
+    db = CatalogueDB(tmp_path / "cat.db")
+    for mid in (1, 2):
+        db.upsert_media_item(
+            {
+                "chat_id": 100,
+                "media_message_id": mid,
+                "media_type": "video",
+                "source_url": "https://example.com/shared",
+                "link_match_method": "proximity",
+            }
+        )
+    db.upsert_media_item(
+        {
+            "chat_id": 100,
+            "media_message_id": 3,
+            "media_type": "video",
+            "source_url": "https://example.com/dead",
+            "link_match_method": "reply",
+        }
+    )
+
+    dl = MagicMock()
+
+    def fake_info(url):
+        if "shared" in url:
+            return True, "", {"title": "Shared Title", "uploader": "Chan", "duration": 90}
+        return False, "ERROR: Video unavailable", {}
+
+    dl.get_info_sync.side_effect = fake_info
+    enricher = MetadataEnricher(dl, max_concurrency=2, delay_seconds=0)
+    res = await enricher.enrich_pending(100, db)
+
+    assert res["total"] == 2
+    assert res["enriched"] == 1
+    assert res["unavailable"] == 1
+    assert dl.get_info_sync.call_count == 2  # deduplicated shared URL
+
+    stats = db.get_summary_stats(100)
+    assert stats["enriched"] == 2
+    assert stats["unavailable"] == 1
+
+
+@pytest.mark.asyncio
+async def test_catalogue_history_orchestration_and_cancellation(tmp_path):
+    cfg = Config()
+    db = CatalogueDB(tmp_path / "cat.db")
+    scanner = MagicMock()
+    scanner.scan_chat = AsyncMock(return_value={"scanned": 5, "linked": 4, "cancelled": 0})
+    enricher = MagicMock()
+    enricher.enrich_pending = AsyncMock(return_value={"total": 4, "enriched": 3, "unavailable": 1, "failed": 0})
+
+    result = await catalogue_history(
+        chat_id=100,
+        cfg=cfg,
+        downloader=MagicMock(),
+        db=db,
+        scanner=scanner,
+        enricher=enricher,
+        job_id="cat_job_1",
+    )
+    assert result["status"] == "completed"
+    scanner.scan_chat.assert_awaited_once()
+    enricher.enrich_pending.assert_awaited_once()
+
+
+def test_media_categorizer_enforces_taxonomy_and_confidence(mocker):
+    cfg = Config()
+    cfg.catalogue_categories = ["Music", "Tutorials", "Unsorted"]
+    cfg.catalogue_min_confidence = 0.7
+    categorizer = MediaCategorizer(cfg)
+
+    mock_client = mocker.patch("ollama.Client").return_value
+    mock_client.chat.return_value = {
+        "message": {"content": json.dumps({"category": "Tutorials", "confidence": 0.92, "clean_title": "Python Tips"})}
+    }
+    cat, conf, title = categorizer.categorize_sync({"media_type": "video", "post_text": "Python tutorial"})
+    assert cat == "Tutorials"
+    assert conf == 0.92
+    assert title == "Python Tips"
+
+    # Low confidence falls back to Unsorted
+    mock_client.chat.return_value = {
+        "message": {"content": json.dumps({"category": "Music", "confidence": 0.4, "clean_title": "Amb"})}
+    }
+    cat2, _, _ = categorizer.categorize_sync({"media_type": "audio", "post_text": "???"})
+    assert cat2 == "Unsorted"

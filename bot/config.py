@@ -34,6 +34,17 @@ class Config:
         self.ollama_timeout: int = int(os.environ.get("OLLAMA_TIMEOUT", "30"))
         self.log_level: str = os.environ.get("LOG_LEVEL", "INFO")
 
+        # Catalogue & MTProto History Config
+        self.catalogue_db_path: str = os.environ.get("CATALOGUE_DB_PATH", "data/catalogue.db")
+        api_id_raw = os.environ.get("TELEGRAM_API_ID", "").strip()
+        self.telegram_api_id: int | None = int(api_id_raw) if api_id_raw.isdigit() else None
+        self.telegram_api_hash: str | None = os.environ.get("TELEGRAM_API_HASH") or None
+        self.telegram_session_path: str = os.environ.get("TELEGRAM_SESSION_PATH", "data/telethon.session")
+        self.archive_dir: str | None = os.environ.get("ARCHIVE_DIR") or self.save_dir
+        raw_cats = os.environ.get("CATALOGUE_CATEGORIES", "Music,Tutorials,Comedy,News,Clips,Unsorted")
+        self.catalogue_categories: list[str] = [c.strip() for c in raw_cats.split(",") if c.strip()] or ["Unsorted"]
+        self.catalogue_min_confidence: float = float(os.environ.get("CATALOGUE_MIN_CONFIDENCE", "0.7"))
+
     def validate(self) -> None:
         """Validate critical configuration."""
         if not self.bot_token:

@@ -65,7 +65,7 @@ def main() -> None:
         "audio":              AudioIntentHandler(cfg, downloader, reporter)
     }
 
-    router = BotRouter(cfg, classifier, handlers)
+    router = BotRouter(cfg, classifier, handlers, downloader=downloader)
 
     request = HTTPXRequest(
         connection_pool_size=8,
@@ -83,6 +83,7 @@ def main() -> None:
 
     # Register handlers
     app.add_handler(CommandHandler("cancel", router.handle_cancel))
+    app.add_handler(CommandHandler("catalogue", router.handle_catalogue))
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,

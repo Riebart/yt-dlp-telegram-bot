@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import time
+import uuid
 from typing import Any
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from bot.config import Config
 from bot.classifier import OllamaClassifier
@@ -28,10 +30,12 @@ class BotRouter:
         cfg: Config,
         classifier: OllamaClassifier,
         handlers: dict[str, BaseIntentHandler],
+        downloader: Any = None,
     ) -> None:
         self._cfg        = cfg
         self._classifier = classifier
         self._handlers   = handlers
+        self._downloader = downloader
         self._log        = log
 
     def _is_authorized(self, chat_id: int) -> bool:
@@ -139,6 +143,89 @@ class BotRouter:
             count += 1
 
         await message.reply_text(f"🛑 Cancelled {count} active task(s).")
+
+    async def handle_catalogue(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Run, resume, reset, or inspect the historical media catalogue task."""
+        message = update.message
+        if message is None:
+            return
+        chat_id = message.chat_id
+
+        if not self._is_authorized(chat_id):
+            self._log.warning("Unauthorised /catalogue  chat_id=%s", chat_id)
+            await message.reply_text("⛔ You are not authorised to use this bot.")
+            return
+
+        from bot.catalogue.db import CatalogueDB
+        from bot.catalogue.task import catalogue_history
+
+        args = (context.args or []) if hasattr(context, "args") else []
+        subcmd = args[0].lower() if args else "run"
+        db = CatalogueDB(self._cfg.catalogue_db_path)
+
+        if subcmd == "status":
+            stats = db.get_summary_stats(chat_id)
+            await message.reply_text(
+                f"📚 *Catalogue Status*\n"
+                f"Total media: {stats['total']}\n"
+                f"Linked to URL: {stats['linked']} (Unlinked: {stats['unlinked']})\n"
+                f"Metadata fetched: {stats['enriched']} (Unavailable: {stats['unavailable']})\n"
+                f"Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
+                parse_mode="Markdown",
+            )
+            return
+
+        if subcmd == "reset":
+            db.clear_checkpoint(chat_id)
+            await message.reply_text("🔄 Catalogue checkpoint cleared. Run `/catalogue` to rescan.", parse_mode="Markdown")
+            return
+
+        if self._downloader is None:
+            await message.reply_text("❌ Downloader is not configured for cataloguing.")
+            return
+
+        job_id = f"cat_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        USER_JOBS.setdefault(chat_id, set()).add(job_id)
+        cancel_keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"cn:{job_id}")]
+        ])
+
+        status_msg = await message.reply_text(
+            "📚 Starting historical media catalogue…",
+            reply_markup=cancel_keyboard,
+        )
+
+        loop = asyncio.get_running_loop()
+
+        def _progress(text: str) -> None:
+            loop.create_task(status_msg.edit_text(text, reply_markup=cancel_keyboard))
+
+        try:
+            result = await catalogue_history(
+                chat_id=chat_id,
+                cfg=self._cfg,
+                downloader=self._downloader,
+                db=db,
+                resume=(subcmd != "fresh"),
+                job_id=job_id,
+                progress_callback=_progress,
+            )
+            if result.get("status") == "cancelled":
+                await status_msg.edit_text("❌ Catalogue task cancelled. Progress was checkpointed.")
+            else:
+                s = result["summary"]
+                await status_msg.edit_text(
+                    f"✅ Catalogue complete!\n"
+                    f"Total: {s['total']} | Linked: {s['linked']} | Enriched: {s['enriched']} | Unavailable: {s['unavailable']}"
+                )
+        except Exception as exc:
+            self._log.exception("Catalogue command failed: %s", exc)
+            await status_msg.edit_text(f"❌ Catalogue failed: {exc}")
+        finally:
+            USER_JOBS[chat_id].discard(job_id)
+            CANCELLATIONS.discard(job_id)
 
     async def handle_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

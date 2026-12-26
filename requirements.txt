@@ -2,6 +2,7 @@ python-telegram-bot
 dotenv
 yt-dlp
 ollama
+telethon
 pytest
 pytest-mock
 pytest-cov
