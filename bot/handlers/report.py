@@ -86,8 +86,8 @@ class ReportSizeIntentHandler(BaseIntentHandler):
 
         report = (
             f"📺 *{markdown_escape(title)}*\n"
-            f"⏳ **Duration**: {duration_str}\n"
-            f"📦 **Size**: {size_str}\n"
+            f"⏳ *Duration*: {duration_str}\n"
+            f"📦 *Size*: {size_str}\n"
             f"{recommendation}\n\n"
             f"How would you like to proceed?"
         )

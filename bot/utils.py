@@ -12,9 +12,8 @@ from bot.state import ACTIVE_PROCESSES
 log = logging.getLogger("bot.utils")
 
 def markdown_escape(text: str) -> str:
-    """Escape characters that have special meaning in Telegram MarkdownV2."""
-    # Note: This is a simplified escape list.
-    for char in r"_*[]()~`>#+-=|{}.!":
+    """Escape characters that have special meaning in Telegram legacy Markdown (v1)."""
+    for char in r"_*`[":
         text = text.replace(char, rf"\{char}")
     return text
 

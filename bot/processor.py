@@ -106,7 +106,7 @@ class FFmpegProcessor:
         audio_bps: int = 0,
         output_path: Path | None = None,
         progress_callback: callable = None,
-        chat_id: int | None = None,
+        chat_id: int | str | None = None,
         depth: int = 0,
         force_software: bool = False,
         status_callback: callable = None,
@@ -168,7 +168,7 @@ class FFmpegProcessor:
 
         # Check cancellation before launch
         if chat_id and chat_id in state.CANCELLATIONS:
-            self._log.info("[%s] Cancellation detected before compression for chat %d.", input_path.name, chat_id)
+            self._log.info("[%s] Cancellation detected before compression for job %s.", input_path.name, chat_id)
             return False, None, "Process was cancelled by user."
 
         try:
@@ -188,46 +188,31 @@ class FFmpegProcessor:
         except Exception as exc:
             return False, None, f"Failed to launch ffmpeg: {exc}"
 
-        # Cancellation watcher — kills the process if the user cancels during encode
-        _cancelled = threading.Event()
-        def _cancellation_watcher():
-            while not _cancelled.is_set():
-                if chat_id and chat_id in state.CANCELLATIONS:
-                    self._log.info("[%s] Cancellation detected during compression for chat %d. Terminating process %d.",
-                                   input_path.name, chat_id, proc.pid)
-                    terminate_process_group(proc.pid)
-                    return
-                _cancelled.wait(timeout=3)
+        out_queue: queue.Queue[str | None] = queue.Queue()
 
-        watcher = None
-        if chat_id:
-            watcher = threading.Thread(target=_cancellation_watcher, daemon=True)
-            watcher.start()
-
-        output_text = ""
-        max_duration = 1200
-        try:
-            output_text, _ = proc.communicate(timeout=max_duration)
-        except subprocess.TimeoutExpired:
-            self._log.error("[%s] Hard timeout reached (%ds). Terminating process %d.", input_path.name, max_duration, proc.pid)
-            terminate_process_group(proc.pid)
+        def _reader() -> None:
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._log.warning("[%s] Process %d did not terminate gracefully after 5s.", input_path.name, proc.pid)
-            return False, None, "Operation timed out."
-        finally:
-            if watcher:
-                _cancelled.set()
-                watcher.join(timeout=2)
-            if chat_id:
-                untrack_process(chat_id, proc)
+                if proc.stdout:
+                    with proc.stdout:
+                        for line in proc.stdout:
+                            out_queue.put(line)
+            except Exception:
+                pass
+            finally:
+                out_queue.put(None)
 
-        # Parse progress from captured output
-        output_lines = output_text.splitlines()
+        reader_thread = threading.Thread(target=_reader, daemon=True)
+        reader_thread.start()
+
+        stdout_buffer: list[str] = []
         progress: dict[str, str] = {}
-        for line in output_lines:
-            line_stripped = line.strip()
+        last_progress_t = 0.0
+        max_duration = 1200
+
+        def _process_line(raw_line: str) -> None:
+            nonlocal progress, last_progress_t
+            stdout_buffer.append(raw_line)
+            line_stripped = raw_line.strip()
             if "=" in line_stripped:
                 k, _, v = line_stripped.partition("=")
                 progress[k.strip()] = v.strip()
@@ -239,10 +224,60 @@ class FFmpegProcessor:
                     speed = progress.get("speed", "?")
                     self._log.info("  %5.1f%%  written=%.2f MiB  speed=%s",
                                    pct, size_mib, speed)
-                except:
+                    now = time.monotonic()
+                    if progress_callback and (now - last_progress_t >= 5.0):
+                        last_progress_t = now
+                        progress_callback(pct, size_mib, speed)
+                except Exception:
                     pass
                 progress = {}
 
+        try:
+            while True:
+                if chat_id and chat_id in state.CANCELLATIONS:
+                    self._log.info("[%s] Cancellation detected during compression for job %s. Terminating process %d.",
+                                   input_path.name, chat_id, proc.pid)
+                    terminate_process_group(proc.pid)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._log.warning("[%s] Process %d did not terminate gracefully after 5s.", input_path.name, proc.pid)
+                    return False, None, "Process was cancelled by user."
+
+                if time.monotonic() - t0 > max_duration:
+                    self._log.error("[%s] Hard timeout reached (%ds). Terminating process %d.", input_path.name, max_duration, proc.pid)
+                    terminate_process_group(proc.pid)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._log.warning("[%s] Process %d did not terminate gracefully after 5s.", input_path.name, proc.pid)
+                    return False, None, "Operation timed out."
+
+                try:
+                    line = out_queue.get(timeout=0.2)
+                    if line is None:
+                        break
+                    _process_line(line)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        break
+
+            # Drain any remaining lines after process exit
+            while True:
+                try:
+                    line = out_queue.get_nowait()
+                    if line is None:
+                        break
+                    _process_line(line)
+                except queue.Empty:
+                    break
+
+            proc.wait(timeout=5)
+        finally:
+            if chat_id:
+                untrack_process(chat_id, proc)
+
+        output_text = "".join(stdout_buffer)
         elapsed = time.monotonic() - t0
 
         if proc.returncode != 0:
@@ -369,7 +404,7 @@ class LargeVideoSplitter:
         self,
         input_path: Path,
         max_size_mb: float,
-        chat_id: int | None = None,
+        chat_id: int | str | None = None,
     ) -> tuple[list[Path], str]:
         """
         Split input_video into chunks that fit within max_size_mb.
@@ -481,7 +516,7 @@ class LargeVideoSplitter:
                             pass
 
                         if chat_id and chat_id in state.CANCELLATIONS:
-                            self._log.info("[%s] Cancellation detected during splitting for chat %d. Terminating process %d.",
+                            self._log.info("[%s] Cancellation detected during splitting for job %s. Terminating process %d.",
                                            input_path.name, chat_id, proc.pid)
                             terminate_process_group(proc.pid)
                             if proc.stdout: proc.stdout.close()
