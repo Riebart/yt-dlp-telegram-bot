@@ -17,6 +17,11 @@ STOP_WORDS = {
     "video", "audio", "clips", "clip", "files", "file", "catalogue", "catalog",
 }
 
+NL_MODIFIER_RE = re.compile(
+    r"\b(longest|oldest|newest|shortest|audio|mp3|nsfw|18\+|adult|youtube|instagram|reddit|tiktok|twitter|top\s+\d+)\b",
+    re.IGNORECASE,
+)
+
 QUERY_SYSTEM_PROMPT = """
 /no_think
 
@@ -54,6 +59,11 @@ def _fallback_parse(query: str) -> dict[str, Any]:
     }
 
 
+def _is_simple_query(query: str) -> bool:
+    tokens = re.findall(r"[A-Za-z0-9_#-]+", query or "")
+    return 1 <= len(tokens) <= 2 and not NL_MODIFIER_RE.search(query or "")
+
+
 class CatalogueSearcher:
     """Natural language + free-text search over CatalogueDB powered by local Ollama."""
 
@@ -62,6 +72,8 @@ class CatalogueSearcher:
         self._log = log
 
     def parse_query_sync(self, query: str) -> dict[str, Any]:
+        if _is_simple_query(query):
+            return _fallback_parse(query)
         try:
             client = ollama.Client(host=self._cfg.ollama_host)
             chat_kwargs = {
@@ -128,18 +140,18 @@ class CatalogueSearcher:
             sort=filters["sort"],
             limit=filters["limit"],
         )
-        # If strict tag+keyword returned nothing, retry with all terms as free-text keywords
-        if not items and (filters["tags"] or filters["keywords"]):
-            combined = list(dict.fromkeys(filters["keywords"] + filters["tags"]))
-            items = db.search_media(
-                chat_id=chat_id,
-                keywords=combined,
-                media_type=filters["media_type"],
-                extractor=filters["extractor"],
-                age_limit_min=filters["age_limit_min"],
-                sort=filters["sort"],
-                limit=filters["limit"],
-            )
+        # If strict LLM-parsed filters returned nothing, fall back to raw free-text tokens
+        # without any LLM-inferred extractor/media_type/age_limit constraints.
+        if not items:
+            raw_filters = _fallback_parse(query)
+            combined = list(dict.fromkeys(raw_filters["keywords"] + raw_filters["tags"]))
+            if combined:
+                items = db.search_media(
+                    chat_id=chat_id,
+                    keywords=combined,
+                    sort=filters["sort"],
+                    limit=filters["limit"],
+                )
         return filters, items
 
     @staticmethod
