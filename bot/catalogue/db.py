@@ -228,6 +228,34 @@ class CatalogueDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_failed_metadata_items(self, chat_id: int, limit: int = 2000) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM media_items
+                WHERE chat_id = ? AND source_url IS NOT NULL AND metadata_status = 'failed'
+                ORDER BY media_message_id ASC
+                LIMIT ?
+                """,
+                (chat_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_failed_error_summary(self, chat_id: int, limit: int = 5) -> list[tuple[str, int]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT substr(COALESCE(error_message, 'Unknown error'), 1, 90) AS err, COUNT(*) AS cnt
+                FROM media_items
+                WHERE chat_id = ? AND metadata_status = 'failed'
+                GROUP BY err
+                ORDER BY cnt DESC
+                LIMIT ?
+                """,
+                (chat_id, limit),
+            ).fetchall()
+            return [(r["err"], int(r["cnt"])) for r in rows]
+
     def update_metadata_by_url(
         self,
         chat_id: int,
@@ -495,6 +523,7 @@ class CatalogueDB:
                     SUM(CASE WHEN source_url IS NOT NULL THEN 1 ELSE 0 END) AS linked,
                     SUM(CASE WHEN source_url IS NULL THEN 1 ELSE 0 END) AS unlinked,
                     SUM(CASE WHEN metadata_status = 'fetched' THEN 1 ELSE 0 END) AS enriched,
+                    SUM(CASE WHEN metadata_status = 'failed' THEN 1 ELSE 0 END) AS failed,
                     SUM(CASE WHEN metadata_status = 'unavailable' THEN 1 ELSE 0 END) AS unavailable,
                     SUM(CASE WHEN tags_json IS NOT NULL THEN 1 ELSE 0 END) AS tagged,
                     SUM(CASE WHEN category IS NOT NULL THEN 1 ELSE 0 END) AS categorized,

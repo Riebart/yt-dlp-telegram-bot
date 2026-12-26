@@ -147,7 +147,7 @@ class BotRouter:
     async def handle_catalogue(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        """Run, resume, reset, search, or inspect the historical media catalogue."""
+        """Run, resume, reset, repair, search, or inspect the historical media catalogue."""
         message = update.message
         if message is None:
             return
@@ -159,6 +159,7 @@ class BotRouter:
             return
 
         from bot.catalogue.db import CatalogueDB
+        from bot.catalogue.enricher import MetadataEnricher
         from bot.catalogue.task import catalogue_history
 
         args = (context.args or []) if hasattr(context, "args") else []
@@ -181,7 +182,7 @@ class BotRouter:
                 f"📚 *Catalogue Status*\n"
                 f"Total media: {stats['total']}\n"
                 f"Linked to URL: {stats['linked']} (Unlinked: {stats['unlinked']})\n"
-                f"Metadata fetched: {stats['enriched']} (Unavailable: {stats['unavailable']})\n"
+                f"Metadata fetched: {stats['enriched']} | Failed (retryable): {stats['failed']} | Unavailable: {stats['unavailable']}\n"
                 f"Tagged: {stats['tagged']} | Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
                 parse_mode="Markdown",
             )
@@ -194,6 +195,55 @@ class BotRouter:
 
         if self._downloader is None:
             await message.reply_text("❌ Downloader is not configured for cataloguing.")
+            return
+
+        if subcmd == "repair":
+            job_id = f"catrep_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+            USER_JOBS.setdefault(chat_id, set()).add(job_id)
+            cancel_keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ Cancel", callback_data=f"cn:{job_id}")]
+            ])
+            status_msg = await message.reply_text(
+                "🔧 Repairing failed/rate-limited metadata fetches…",
+                reply_markup=cancel_keyboard,
+            )
+            loop = asyncio.get_running_loop()
+
+            def _rep_progress(done: int, total: int, enriched: int, unavailable: int) -> None:
+                loop.create_task(
+                    status_msg.edit_text(
+                        f"🔧 Repairing metadata: {done}/{total} URLs ({enriched} recovered, {unavailable} unavailable)…",
+                        reply_markup=cancel_keyboard,
+                    )
+                )
+
+            try:
+                enricher = MetadataEnricher(self._downloader, max_concurrency=1, delay_seconds=2.5)
+                res = await enricher.enrich_pending(
+                    chat_id=chat_id,
+                    db=db,
+                    cancel_check=lambda: job_id in CANCELLATIONS,
+                    progress_callback=_rep_progress,
+                    only_failed=True,
+                )
+                if job_id in CANCELLATIONS:
+                    await status_msg.edit_text("❌ Catalogue repair cancelled.")
+                else:
+                    lines = [
+                        f"✅ Catalogue repair complete! Retried: {res['total']} | Recovered: {res['enriched']} | Still failed: {res['failed']} | Unavailable: {res['unavailable']}"
+                    ]
+                    top_errs = db.get_failed_error_summary(chat_id, limit=5)
+                    if top_errs:
+                        lines.append("\nTop remaining errors:")
+                        for err, cnt in top_errs:
+                            lines.append(f"- ({cnt}x) {err}")
+                    await status_msg.edit_text("\n".join(lines)[:4000])
+            except Exception as exc:
+                self._log.exception("Catalogue repair failed: %s", exc)
+                await status_msg.edit_text(f"❌ Catalogue repair failed: {exc}")
+            finally:
+                USER_JOBS[chat_id].discard(job_id)
+                CANCELLATIONS.discard(job_id)
             return
 
         job_id = f"cat_{int(time.time())}_{uuid.uuid4().hex[:6]}"
@@ -233,7 +283,7 @@ class BotRouter:
                 s = result["summary"]
                 await status_msg.edit_text(
                     f"✅ Catalogue complete!\n"
-                    f"Total: {s['total']} | Linked: {s['linked']} | Enriched: {s['enriched']} | Unavailable: {s['unavailable']}"
+                    f"Total: {s['total']} | Linked: {s['linked']} | Enriched: {s['enriched']} | Failed: {s['failed']} | Unavailable: {s['unavailable']}"
                 )
         except Exception as exc:
             self._log.exception("Catalogue command failed: %s", exc)
