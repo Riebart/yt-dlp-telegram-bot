@@ -61,8 +61,24 @@ Supported intents and their required response shapes:
       The message has NO URL and the user wants to search, find, or list
       previously downloaded or catalogued videos/audio by artist, performer,
       tag, genre, keyword, or duration.
-      Example: "find my tutorials", "search catalogue for Daft Punk",
-      "show me videos tagged comedy".
+      Example: "find my tutorials", "search for Daft Punk",
+      "show me videos tagged comedy", "what videos do I have of ...".
+
+  {"intent": "catalogue_detail"}
+      The message has NO URL and the user asks for catalogue statistics,
+      detailed breakdown, counts by tag/category/URL/metadata completeness,
+      or "how many videos do I have".
+      Example: "catalogue stats", "show catalogue detail", "what are my top tags".
+
+  {"intent": "catalogue_repair"}
+      The message has NO URL and the user wants to retry or repair failed or
+      rate-limited metadata fetches.
+      Example: "repair catalogue", "retry failed metadata", "fix failed links".
+
+  {"intent": "catalogue_build"}
+      The message has NO URL and the user wants to scan chat history and
+      build or rebuild the media catalogue.
+      Example: "build catalogue", "scan chat history", "index my media".
 
   {"intent": "unknown", "reply": "<one or two friendly sentences>"}
       Anything else: general chat, questions unrelated to media, non-media URLs
@@ -83,8 +99,15 @@ As new intents are added they will be listed here.
     def _keyword_classify(self, text: str) -> str:
         t = text.lower()
         has_url = bool(re.search(r"https?://", t))
-        if not has_url and re.search(r"\b(find|search|lookup|show me|list my|catalogue|catalog)\b", t):
-            return "search_catalogue"
+        if not has_url:
+            if re.search(r"\b(repair|retry failed|fix failed)\b", t):
+                return "catalogue_repair"
+            if re.search(r"\b(build|rebuild|scan history|index my)\b", t) and re.search(r"\b(catalogue|catalog|history|media|videos)\b", t):
+                return "catalogue_build"
+            if re.search(r"\b(detail|stats|status|top tags|how many)\b", t) and re.search(r"\b(catalogue|catalog|tags|videos|media)\b", t):
+                return "catalogue_detail"
+            if re.search(r"\b(find|search|lookup|show me|list my|what videos)\b", t):
+                return "search_catalogue"
         if re.search(r'\b(compress|shrink|make.{0,10}smaller|reduce.{0,10}size)\b', t):
             return "large_video_compress"
         if re.search(r'\b(split|chunk|part|divide)\b', t):

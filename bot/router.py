@@ -19,6 +19,23 @@ EXPLICIT_VIDEO_INTENTS = {
     "large_video_auto",
 }
 
+CATALOGUE_HELP_TEXT = (
+    "📚 *Catalogue Commands*\n"
+    "- `/catalogue <query>` or `/catalogue find <query>` — Search by artist, tag, keyword, or natural language\n"
+    "- `/catalogue detail` — Detailed breakdown by metadata completeness, URL link method, extractor, category, and top tags\n"
+    "- `/catalogue status` — Quick summary counts\n"
+    "- `/catalogue repair` — Retry failed or rate-limited metadata fetches (skips history scan)\n"
+    "- `/catalogue build` — Scan Telegram history and enrich metadata (`build fresh` to ignore checkpoint)\n"
+    "- `/catalogue reset` — Clear scan checkpoint\n"
+    "- `/catalogue help` — Show this help\n\n"
+    "💬 *Natural Language (no command needed):*\n"
+    "- _\"find my longest comedy videos\"_\n"
+    "- _\"show catalogue detail\"_\n"
+    "- _\"repair failed metadata\"_\n"
+    "- _\"build catalogue\"_"
+)
+
+
 class BotRouter:
     """
     Receives every Telegram message, runs auth, classifies intent via Ollama,
@@ -96,6 +113,17 @@ class BotRouter:
         await asyncio.sleep(2)
         await status_msg.delete()
 
+        # Built-in natural-language catalogue intents
+        if intent == "catalogue_detail":
+            await self._send_catalogue_detail(message)
+            return
+        if intent == "catalogue_repair":
+            await self._run_catalogue_repair(message)
+            return
+        if intent == "catalogue_build":
+            await self._run_catalogue_build(message, context, resume=True)
+            return
+
         # Dispatch
         handler = self._handlers.get(intent)
         if handler is not None:
@@ -144,108 +172,110 @@ class BotRouter:
 
         await message.reply_text(f"🛑 Cancelled {count} active task(s).")
 
-    async def handle_catalogue(
-        self, update: Update, context: ContextTypes.DEFAULT_TYPE
-    ) -> None:
-        """Run, resume, reset, repair, search, or inspect the historical media catalogue."""
-        message = update.message
-        if message is None:
-            return
+    async def _send_catalogue_detail(self, message) -> None:
+        from bot.catalogue.db import CatalogueDB
+
         chat_id = message.chat_id
+        db = CatalogueDB(self._cfg.catalogue_db_path)
+        detail = db.get_detailed_stats(chat_id)
+        s = detail["summary"]
 
-        if not self._is_authorized(chat_id):
-            self._log.warning("Unauthorised /catalogue  chat_id=%s", chat_id)
-            await message.reply_text("⛔ You are not authorised to use this bot.")
-            return
+        lines = [
+            "📊 *Catalogue Detail*",
+            f"Total media: {s['total']} | Linked: {s['linked']} | Unlinked: {s['unlinked']}",
+            "",
+            "*Metadata completeness:*",
+        ]
+        for k, v in detail["by_meta"]:
+            lines.append(f"- {k}: {v}")
 
+        lines.append("\n*URL link method:*")
+        for k, v in detail["by_link"]:
+            lines.append(f"- {k}: {v}")
+
+        if detail["by_extractor"]:
+            lines.append("\n*Top extractors:*")
+            for k, v in detail["by_extractor"]:
+                lines.append(f"- {k}: {v}")
+
+        if detail["by_category"]:
+            lines.append("\n*Categories:*")
+            for k, v in detail["by_category"]:
+                lines.append(f"- {k}: {v}")
+
+        if detail["top_tags"]:
+            tag_str = ", ".join(f"{t} ({c})" for t, c in detail["top_tags"])
+            lines.append(f"\n*Top tags:*\n{tag_str}")
+
+        await message.reply_text("\n".join(lines)[:4000], parse_mode="Markdown")
+
+    async def _run_catalogue_repair(self, message) -> None:
         from bot.catalogue.db import CatalogueDB
         from bot.catalogue.enricher import MetadataEnricher
-        from bot.catalogue.task import catalogue_history
-
-        args = (context.args or []) if hasattr(context, "args") else []
-        subcmd = args[0].lower() if args else "run"
-        db = CatalogueDB(self._cfg.catalogue_db_path)
-
-        if subcmd == "find":
-            query = " ".join(args[1:]).strip()
-            search_handler = self._handlers.get("search_catalogue")
-            if search_handler is not None:
-                await search_handler.handle(message, context, query)
-            else:
-                from bot.handlers.search import SearchCatalogueIntentHandler
-                await SearchCatalogueIntentHandler(self._cfg).handle(message, context, query)
-            return
-
-        if subcmd == "status":
-            stats = db.get_summary_stats(chat_id)
-            await message.reply_text(
-                f"📚 *Catalogue Status*\n"
-                f"Total media: {stats['total']}\n"
-                f"Linked to URL: {stats['linked']} (Unlinked: {stats['unlinked']})\n"
-                f"Metadata fetched: {stats['enriched']} | Failed (retryable): {stats['failed']} | Unavailable: {stats['unavailable']}\n"
-                f"Tagged: {stats['tagged']} | Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
-                parse_mode="Markdown",
-            )
-            return
-
-        if subcmd == "reset":
-            db.clear_checkpoint(chat_id)
-            await message.reply_text("🔄 Catalogue checkpoint cleared. Run `/catalogue` to rescan.", parse_mode="Markdown")
-            return
 
         if self._downloader is None:
             await message.reply_text("❌ Downloader is not configured for cataloguing.")
             return
 
-        if subcmd == "repair":
-            job_id = f"catrep_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-            USER_JOBS.setdefault(chat_id, set()).add(job_id)
-            cancel_keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("❌ Cancel", callback_data=f"cn:{job_id}")]
-            ])
-            status_msg = await message.reply_text(
-                "🔧 Repairing failed/rate-limited metadata fetches…",
-                reply_markup=cancel_keyboard,
+        chat_id = message.chat_id
+        db = CatalogueDB(self._cfg.catalogue_db_path)
+        job_id = f"catrep_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        USER_JOBS.setdefault(chat_id, set()).add(job_id)
+        cancel_keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"cn:{job_id}")]
+        ])
+        status_msg = await message.reply_text(
+            "🔧 Repairing failed/rate-limited metadata fetches…",
+            reply_markup=cancel_keyboard,
+        )
+        loop = asyncio.get_running_loop()
+
+        def _rep_progress(done: int, total: int, enriched: int, unavailable: int) -> None:
+            loop.create_task(
+                status_msg.edit_text(
+                    f"🔧 Repairing metadata: {done}/{total} URLs ({enriched} recovered, {unavailable} unavailable)…",
+                    reply_markup=cancel_keyboard,
+                )
             )
-            loop = asyncio.get_running_loop()
 
-            def _rep_progress(done: int, total: int, enriched: int, unavailable: int) -> None:
-                loop.create_task(
-                    status_msg.edit_text(
-                        f"🔧 Repairing metadata: {done}/{total} URLs ({enriched} recovered, {unavailable} unavailable)…",
-                        reply_markup=cancel_keyboard,
-                    )
-                )
+        try:
+            enricher = MetadataEnricher(self._downloader, max_concurrency=1, delay_seconds=2.5)
+            res = await enricher.enrich_pending(
+                chat_id=chat_id,
+                db=db,
+                cancel_check=lambda: job_id in CANCELLATIONS,
+                progress_callback=_rep_progress,
+                only_failed=True,
+            )
+            if job_id in CANCELLATIONS:
+                await status_msg.edit_text("❌ Catalogue repair cancelled.")
+            else:
+                lines = [
+                    f"✅ Catalogue repair complete! Retried: {res['total']} | Recovered: {res['enriched']} | Still failed: {res['failed']} | Unavailable: {res['unavailable']}"
+                ]
+                top_errs = db.get_failed_error_summary(chat_id, limit=5)
+                if top_errs:
+                    lines.append("\nTop remaining errors:")
+                    for err, cnt in top_errs:
+                        lines.append(f"- ({cnt}x) {err}")
+                await status_msg.edit_text("\n".join(lines)[:4000])
+        except Exception as exc:
+            self._log.exception("Catalogue repair failed: %s", exc)
+            await status_msg.edit_text(f"❌ Catalogue repair failed: {exc}")
+        finally:
+            USER_JOBS[chat_id].discard(job_id)
+            CANCELLATIONS.discard(job_id)
 
-            try:
-                enricher = MetadataEnricher(self._downloader, max_concurrency=1, delay_seconds=2.5)
-                res = await enricher.enrich_pending(
-                    chat_id=chat_id,
-                    db=db,
-                    cancel_check=lambda: job_id in CANCELLATIONS,
-                    progress_callback=_rep_progress,
-                    only_failed=True,
-                )
-                if job_id in CANCELLATIONS:
-                    await status_msg.edit_text("❌ Catalogue repair cancelled.")
-                else:
-                    lines = [
-                        f"✅ Catalogue repair complete! Retried: {res['total']} | Recovered: {res['enriched']} | Still failed: {res['failed']} | Unavailable: {res['unavailable']}"
-                    ]
-                    top_errs = db.get_failed_error_summary(chat_id, limit=5)
-                    if top_errs:
-                        lines.append("\nTop remaining errors:")
-                        for err, cnt in top_errs:
-                            lines.append(f"- ({cnt}x) {err}")
-                    await status_msg.edit_text("\n".join(lines)[:4000])
-            except Exception as exc:
-                self._log.exception("Catalogue repair failed: %s", exc)
-                await status_msg.edit_text(f"❌ Catalogue repair failed: {exc}")
-            finally:
-                USER_JOBS[chat_id].discard(job_id)
-                CANCELLATIONS.discard(job_id)
+    async def _run_catalogue_build(self, message, context: ContextTypes.DEFAULT_TYPE, resume: bool = True) -> None:
+        from bot.catalogue.db import CatalogueDB
+        from bot.catalogue.task import catalogue_history
+
+        if self._downloader is None:
+            await message.reply_text("❌ Downloader is not configured for cataloguing.")
             return
 
+        chat_id = message.chat_id
+        db = CatalogueDB(self._cfg.catalogue_db_path)
         job_id = f"cat_{int(time.time())}_{uuid.uuid4().hex[:6]}"
         USER_JOBS.setdefault(chat_id, set()).add(job_id)
         cancel_keyboard = InlineKeyboardMarkup([
@@ -253,7 +283,7 @@ class BotRouter:
         ])
 
         status_msg = await message.reply_text(
-            "📚 Starting historical media catalogue…",
+            "📚 Starting historical media catalogue build…",
             reply_markup=cancel_keyboard,
         )
 
@@ -272,7 +302,7 @@ class BotRouter:
                 cfg=self._cfg,
                 downloader=self._downloader,
                 db=db,
-                resume=(subcmd != "fresh"),
+                resume=resume,
                 job_id=job_id,
                 progress_callback=_progress,
                 target_entity=bot_entity,
@@ -282,15 +312,83 @@ class BotRouter:
             else:
                 s = result["summary"]
                 await status_msg.edit_text(
-                    f"✅ Catalogue complete!\n"
+                    f"✅ Catalogue build complete!\n"
                     f"Total: {s['total']} | Linked: {s['linked']} | Enriched: {s['enriched']} | Failed: {s['failed']} | Unavailable: {s['unavailable']}"
                 )
         except Exception as exc:
-            self._log.exception("Catalogue command failed: %s", exc)
-            await status_msg.edit_text(f"❌ Catalogue failed: {exc}")
+            self._log.exception("Catalogue build failed: %s", exc)
+            await status_msg.edit_text(f"❌ Catalogue build failed: {exc}")
         finally:
             USER_JOBS[chat_id].discard(job_id)
             CANCELLATIONS.discard(job_id)
+
+    async def handle_catalogue(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Default `/catalogue <query>` to find; support build, detail, status, repair, reset, help."""
+        message = update.message
+        if message is None:
+            return
+        chat_id = message.chat_id
+
+        if not self._is_authorized(chat_id):
+            self._log.warning("Unauthorised /catalogue  chat_id=%s", chat_id)
+            await message.reply_text("⛔ You are not authorised to use this bot.")
+            return
+
+        from bot.catalogue.db import CatalogueDB
+
+        args = (context.args or []) if hasattr(context, "args") else []
+        if not args:
+            await message.reply_text(CATALOGUE_HELP_TEXT, parse_mode="Markdown")
+            return
+
+        subcmd = args[0].lower()
+
+        if subcmd == "help":
+            await message.reply_text(CATALOGUE_HELP_TEXT, parse_mode="Markdown")
+            return
+
+        if subcmd == "status":
+            db = CatalogueDB(self._cfg.catalogue_db_path)
+            stats = db.get_summary_stats(chat_id)
+            await message.reply_text(
+                f"📚 *Catalogue Status*\n"
+                f"Total media: {stats['total']}\n"
+                f"Linked to URL: {stats['linked']} (Unlinked: {stats['unlinked']})\n"
+                f"Metadata fetched: {stats['enriched']} | Failed (retryable): {stats['failed']} | Unavailable: {stats['unavailable']}\n"
+                f"Tagged: {stats['tagged']} | Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
+                parse_mode="Markdown",
+            )
+            return
+
+        if subcmd == "detail":
+            await self._send_catalogue_detail(message)
+            return
+
+        if subcmd == "reset":
+            db = CatalogueDB(self._cfg.catalogue_db_path)
+            db.clear_checkpoint(chat_id)
+            await message.reply_text("🔄 Catalogue checkpoint cleared. Run `/catalogue build` to rescan.", parse_mode="Markdown")
+            return
+
+        if subcmd == "repair":
+            await self._run_catalogue_repair(message)
+            return
+
+        if subcmd == "build":
+            fresh = len(args) > 1 and args[1].lower() == "fresh"
+            await self._run_catalogue_build(message, context, resume=(not fresh))
+            return
+
+        # Default: `/catalogue <query>` or `/catalogue find <query>`
+        query = " ".join(args[1:] if subcmd == "find" else args).strip()
+        search_handler = self._handlers.get("search_catalogue")
+        if search_handler is not None:
+            await search_handler.handle(message, context, query)
+        else:
+            from bot.handlers.search import SearchCatalogueIntentHandler
+            await SearchCatalogueIntentHandler(self._cfg).handle(message, context, query)
 
     async def handle_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

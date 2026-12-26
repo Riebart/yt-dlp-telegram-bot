@@ -412,6 +412,46 @@ class CatalogueDB:
             ).fetchall()
             return [(r["tag"], int(r["cnt"])) for r in rows]
 
+    def get_detailed_stats(self, chat_id: int) -> dict[str, Any]:
+        summary = self.get_summary_stats(chat_id)
+        with self._connect() as conn:
+            by_meta = [
+                (r["metadata_status"], int(r["cnt"]))
+                for r in conn.execute(
+                    "SELECT metadata_status, COUNT(*) AS cnt FROM media_items WHERE chat_id = ? GROUP BY metadata_status ORDER BY cnt DESC",
+                    (chat_id,),
+                ).fetchall()
+            ]
+            by_link = [
+                (r["link_match_method"] or "unlinked", int(r["cnt"]))
+                for r in conn.execute(
+                    "SELECT link_match_method, COUNT(*) AS cnt FROM media_items WHERE chat_id = ? GROUP BY link_match_method ORDER BY cnt DESC",
+                    (chat_id,),
+                ).fetchall()
+            ]
+            by_extractor = [
+                (r["extractor"], int(r["cnt"]))
+                for r in conn.execute(
+                    "SELECT COALESCE(extractor, 'unknown') AS extractor, COUNT(*) AS cnt FROM media_items WHERE chat_id = ? GROUP BY extractor ORDER BY cnt DESC LIMIT 10",
+                    (chat_id,),
+                ).fetchall()
+            ]
+            by_category = [
+                (r["category"], int(r["cnt"]))
+                for r in conn.execute(
+                    "SELECT COALESCE(category, 'Uncategorized') AS category, COUNT(*) AS cnt FROM media_items WHERE chat_id = ? GROUP BY category ORDER BY cnt DESC LIMIT 10",
+                    (chat_id,),
+                ).fetchall()
+            ]
+        return {
+            "summary": summary,
+            "by_meta": by_meta,
+            "by_link": by_link,
+            "by_extractor": by_extractor,
+            "by_category": by_category,
+            "top_tags": self.get_top_tags(chat_id, limit=15),
+        }
+
     def get_uncategorized_items(self, chat_id: int, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
