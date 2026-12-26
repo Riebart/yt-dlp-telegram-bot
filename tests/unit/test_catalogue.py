@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,6 +13,7 @@ from bot.catalogue.organizer import MediaCategorizer
 from bot.catalogue.scanner import HistoryScanner
 from bot.catalogue.task import catalogue_history
 from bot.config import Config
+from bot.handlers.download import DownloadIntentHandler
 
 
 async def _async_iter(items):
@@ -103,6 +105,53 @@ def test_catalogue_db_upsert_facets_and_queries(tmp_path):
     db.save_run_checkpoint("run1", 100, 10, "completed", 1, 1, 0, finished=True)
     latest = db.get_latest_run(100)
     assert latest["last_message_id"] == 10
+
+
+def test_go_forward_live_catalogue_retains_request_intent_and_raw_metadata(tmp_path):
+    cfg = Config()
+    cfg.catalogue_db_path = str(tmp_path / "live.db")
+    handler = DownloadIntentHandler(cfg, MagicMock(), MagicMock())
+
+    sent_msg = SimpleNamespace(
+        message_id=555,
+        video=SimpleNamespace(file_unique_id="uniq_555"),
+        document=None,
+    )
+    raw_info = {
+        "id": "abc123",
+        "title": "Live Video",
+        "age_limit": 18,
+        "extractor": "SiteX",
+        "tags": ["TagOne", "TagTwo"],
+        "custom_extra_field": "retained_for_future_indexing",
+    }
+
+    handler.record_live_catalogue(
+        chat_id=100,
+        source_message_id=554,
+        source_url="https://example.com/live",
+        request_text="download https://example.com/live #favorite [GenreA]",
+        request_intent="large_video_compress",
+        media_type="video",
+        file_name="live.mp4",
+        caption="✅ Live Video",
+        info=raw_info,
+        sent_msg=sent_msg,
+        local_path=Path("/archive/live.mp4"),
+    )
+
+    db = CatalogueDB(cfg.catalogue_db_path)
+    items = db.get_items_by_tag(100, "favorite")
+    assert len(items) == 1
+    row = items[0]
+    assert row["request_intent"] == "large_video_compress"
+    assert row["source_url"] == "https://example.com/live"
+    assert row["age_limit"] == 18
+    assert row["extractor"] == "SiteX"
+    assert row["local_path"] == "/archive/live.mp4"
+    assert "retained_for_future_indexing" in row["raw_metadata_json"]
+    assert len(db.get_items_by_tag(100, "tagone")) == 1
+    assert len(db.get_items_by_tag(100, "genrea")) == 1
 
 
 @pytest.mark.asyncio

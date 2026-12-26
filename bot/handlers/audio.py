@@ -28,6 +28,7 @@ class AudioIntentHandler(BaseIntentHandler):
       1. Extract URL from text
       2. Download best audio via yt-dlp, postprocess to MP3
       3. Upload to Telegram as an audio message
+      4. Record go-forward catalogue metadata in SQLite
     """
 
     def __init__(self, cfg: Config, downloader: YtdlpDownloader, report_handler: ReportSizeIntentHandler = None) -> None:
@@ -48,6 +49,7 @@ class AudioIntentHandler(BaseIntentHandler):
         url        = urls[0]
         message_id = message.message_id
         chat_id    = message.chat_id
+        request_intent = override_action or "audio"
 
         job_id = f"job_{int(time.time())}_{uuid.uuid4().hex[:6]}"
         if chat_id not in USER_JOBS:
@@ -88,7 +90,7 @@ class AudioIntentHandler(BaseIntentHandler):
 
                 try:
                     loop = asyncio.get_running_loop()
-                    success, err_msg, _ = await asyncio.wait_for(
+                    success, err_msg, info = await asyncio.wait_for(
                         loop.run_in_executor(
                             None, self._downloader.download_audio_sync, url, output_tpl, prog_ctx, loop
                         ),
@@ -142,12 +144,14 @@ class AudioIntentHandler(BaseIntentHandler):
                     return
 
                 # Optional local archive
+                saved_local_path: Path | None = None
                 if self._cfg.save_dir:
                     dest = Path(self._cfg.save_dir) / audio_path.name
                     Path(self._cfg.save_dir).mkdir(parents=True, exist_ok=True)
                     try:
                         import shutil
                         shutil.copy(audio_path, dest)
+                        saved_local_path = dest
                         self._log.info("Saved local copy  path=%s", dest)
                     except Exception as exc:
                         self._log.warning("Could not save local copy  dest=%s  err=%s", dest, exc)
@@ -162,8 +166,22 @@ class AudioIntentHandler(BaseIntentHandler):
                 )
 
                 escaped_title = markdown_escape(audio_path.stem)
+                caption = f"✅ {escaped_title}"
                 try:
-                    await self.upload_media(message, context, audio_path, f"✅ {escaped_title}", "audio")
+                    sent_msg = await self.upload_media(message, context, audio_path, caption, "audio")
+                    self.record_live_catalogue(
+                        chat_id=chat_id,
+                        source_message_id=message_id,
+                        source_url=url,
+                        request_text=text,
+                        request_intent=request_intent,
+                        media_type="audio",
+                        file_name=audio_path.name,
+                        caption=caption,
+                        info=info,
+                        sent_msg=sent_msg,
+                        local_path=saved_local_path,
+                    )
                     self._log.info("Audio upload request completed for %s", audio_path.name)
                 except Exception as exc:
                     self._log.error("Audio upload failed  file=%s  err=%s", audio_path.name, exc, exc_info=True)

@@ -12,7 +12,7 @@ def _utc_now() -> str:
 
 
 class CatalogueDB:
-    """Persistent, crash-safe SQLite store for historical media cataloguing."""
+    """Persistent, crash-safe SQLite store for historical and go-forward media cataloguing."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._path = Path(db_path)
@@ -40,10 +40,13 @@ class CatalogueDB:
                     posted_at TEXT,
                     source_message_id INTEGER,
                     source_url TEXT,
+                    request_text TEXT,
+                    request_intent TEXT,
                     link_match_method TEXT DEFAULT 'unlinked',
                     split_group_id TEXT,
                     metadata_status TEXT NOT NULL DEFAULT 'pending',
                     metadata_json TEXT,
+                    raw_metadata_json TEXT,
                     tags_json TEXT,
                     age_limit INTEGER,
                     extractor TEXT,
@@ -87,7 +90,7 @@ class CatalogueDB:
                 );
                 """
             )
-            # Safe migration for existing databases created before facet columns existed
+            # Safe migration for existing databases
             existing_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(media_items)").fetchall()
             }
@@ -95,6 +98,9 @@ class CatalogueDB:
                 ("tags_json", "TEXT"),
                 ("age_limit", "INTEGER"),
                 ("extractor", "TEXT"),
+                ("request_text", "TEXT"),
+                ("request_intent", "TEXT"),
+                ("raw_metadata_json", "TEXT"),
             ):
                 if col_def[0] not in existing_cols:
                     conn.execute(f"ALTER TABLE media_items ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -119,9 +125,20 @@ class CatalogueDB:
     def upsert_media_item(self, item: dict[str, Any]) -> None:
         now = _utc_now()
         post_tags = extract_post_facets(item.get("post_text"))
+        req_tags = extract_post_facets(item.get("request_text"))
+        meta_dict = item.get("metadata") if isinstance(item.get("metadata"), dict) else None
+        meta_tags, meta_age, meta_extractor = extract_metadata_facets(meta_dict)
+
         explicit_tags = item.get("tags") or []
-        merged_tags = merge_facets(post_tags, explicit_tags)
+        merged_tags = merge_facets(post_tags, req_tags, meta_tags, explicit_tags)
         tags_json = json.dumps(merged_tags) if merged_tags else None
+
+        raw_meta = item.get("raw_metadata")
+        raw_meta_json = (
+            json.dumps(raw_meta, default=str)
+            if isinstance(raw_meta, dict)
+            else item.get("raw_metadata_json")
+        )
 
         with self._connect() as conn:
             conn.execute(
@@ -129,15 +146,19 @@ class CatalogueDB:
                 INSERT INTO media_items (
                     chat_id, media_message_id, file_unique_id, file_name,
                     media_type, post_text, posted_at, source_message_id,
-                    source_url, link_match_method, split_group_id,
-                    metadata_status, metadata_json, tags_json, age_limit,
-                    extractor, sync_status, updated_at
+                    source_url, request_text, request_intent,
+                    link_match_method, split_group_id,
+                    metadata_status, metadata_json, raw_metadata_json,
+                    tags_json, age_limit, extractor, local_path,
+                    sync_status, updated_at
                 ) VALUES (
                     :chat_id, :media_message_id, :file_unique_id, :file_name,
                     :media_type, :post_text, :posted_at, :source_message_id,
-                    :source_url, :link_match_method, :split_group_id,
-                    :metadata_status, :metadata_json, :tags_json, :age_limit,
-                    :extractor, :sync_status, :updated_at
+                    :source_url, :request_text, :request_intent,
+                    :link_match_method, :split_group_id,
+                    :metadata_status, :metadata_json, :raw_metadata_json,
+                    :tags_json, :age_limit, :extractor, :local_path,
+                    :sync_status, :updated_at
                 )
                 ON CONFLICT(chat_id, media_message_id) DO UPDATE SET
                     file_unique_id = COALESCE(excluded.file_unique_id, media_items.file_unique_id),
@@ -145,14 +166,20 @@ class CatalogueDB:
                     post_text = COALESCE(excluded.post_text, media_items.post_text),
                     source_message_id = COALESCE(excluded.source_message_id, media_items.source_message_id),
                     source_url = COALESCE(excluded.source_url, media_items.source_url),
+                    request_text = COALESCE(excluded.request_text, media_items.request_text),
+                    request_intent = COALESCE(excluded.request_intent, media_items.request_intent),
                     link_match_method = CASE
                         WHEN excluded.source_url IS NOT NULL THEN excluded.link_match_method
                         ELSE media_items.link_match_method
                     END,
                     split_group_id = COALESCE(excluded.split_group_id, media_items.split_group_id),
+                    metadata_status = COALESCE(excluded.metadata_status, media_items.metadata_status),
+                    metadata_json = COALESCE(excluded.metadata_json, media_items.metadata_json),
+                    raw_metadata_json = COALESCE(excluded.raw_metadata_json, media_items.raw_metadata_json),
                     tags_json = COALESCE(excluded.tags_json, media_items.tags_json),
                     age_limit = COALESCE(excluded.age_limit, media_items.age_limit),
                     extractor = COALESCE(excluded.extractor, media_items.extractor),
+                    local_path = COALESCE(excluded.local_path, media_items.local_path),
                     updated_at = excluded.updated_at
                 """,
                 {
@@ -162,16 +189,20 @@ class CatalogueDB:
                     "file_name": item.get("file_name"),
                     "media_type": item.get("media_type", "video"),
                     "post_text": item.get("post_text"),
-                    "posted_at": item.get("posted_at"),
+                    "posted_at": item.get("posted_at") or now,
                     "source_message_id": item.get("source_message_id"),
                     "source_url": item.get("source_url"),
+                    "request_text": item.get("request_text"),
+                    "request_intent": item.get("request_intent"),
                     "link_match_method": item.get("link_match_method", "unlinked"),
                     "split_group_id": item.get("split_group_id"),
                     "metadata_status": item.get("metadata_status", "pending" if item.get("source_url") else "unavailable"),
-                    "metadata_json": json.dumps(item["metadata"]) if isinstance(item.get("metadata"), dict) else item.get("metadata_json"),
+                    "metadata_json": json.dumps(meta_dict, default=str) if meta_dict is not None else item.get("metadata_json"),
+                    "raw_metadata_json": raw_meta_json,
                     "tags_json": tags_json,
-                    "age_limit": item.get("age_limit"),
-                    "extractor": item.get("extractor"),
+                    "age_limit": item.get("age_limit") if item.get("age_limit") is not None else meta_age,
+                    "extractor": item.get("extractor") or meta_extractor,
+                    "local_path": item.get("local_path"),
                     "sync_status": item.get("sync_status", "discovered"),
                     "updated_at": now,
                 },
@@ -182,7 +213,8 @@ class CatalogueDB:
                     (item["chat_id"], item["media_message_id"]),
                 ).fetchone()
                 if row:
-                    self._sync_media_tags(conn, row["id"], merged_tags, "post")
+                    self._sync_media_tags(conn, row["id"], merge_facets(post_tags, req_tags, explicit_tags), "post")
+                    self._sync_media_tags(conn, row["id"], meta_tags, "metadata")
 
     def get_pending_metadata_items(self, chat_id: int, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -204,9 +236,11 @@ class CatalogueDB:
         status: str,
         metadata: dict[str, Any] | None = None,
         error: str | None = None,
+        raw_metadata: dict[str, Any] | None = None,
     ) -> int:
         now = _utc_now()
-        meta_str = json.dumps(metadata) if metadata is not None else None
+        meta_str = json.dumps(metadata, default=str) if metadata is not None else None
+        raw_str = json.dumps(raw_metadata, default=str) if raw_metadata is not None else None
         sync_status = "catalogued" if status in ("fetched", "unavailable") else "discovered"
         meta_tags, age_limit, extractor = extract_metadata_facets(metadata)
 
@@ -221,6 +255,7 @@ class CatalogueDB:
                 UPDATE media_items
                 SET metadata_status = ?,
                     metadata_json = COALESCE(?, metadata_json),
+                    raw_metadata_json = COALESCE(?, raw_metadata_json),
                     age_limit = COALESCE(?, age_limit),
                     extractor = COALESCE(?, extractor),
                     sync_status = CASE WHEN sync_status = 'discovered' THEN ? ELSE sync_status END,
@@ -228,7 +263,7 @@ class CatalogueDB:
                     updated_at = ?
                 WHERE chat_id = ? AND source_url = ?
                 """,
-                (status, meta_str, age_limit, extractor, sync_status, error, now, chat_id, source_url),
+                (status, meta_str, raw_str, age_limit, extractor, sync_status, error, now, chat_id, source_url),
             )
 
             if meta_tags:

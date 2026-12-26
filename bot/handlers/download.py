@@ -32,6 +32,7 @@ class DownloadIntentHandler(BaseIntentHandler):
       2. Download via yt-dlp
       3. Process (Compress/Split) if over size limit
       4. Upload (all chunks if split) to Telegram
+      5. Record go-forward catalogue metadata in SQLite
     """
 
     def __init__(self, cfg: Config, downloader: YtdlpDownloader, ffmpeg: FFmpegProcessor, report_handler: ReportSizeIntentHandler = None) -> None:
@@ -57,10 +58,11 @@ class DownloadIntentHandler(BaseIntentHandler):
         url        = urls[0]
         message_id = message.message_id
         chat_id    = message.chat_id
-        
+        request_intent = override_action or "download"
+
         # Generate unique Job ID for this specific download task
         job_id = f"job_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        
+
         # Track this job for the user
         if chat_id not in USER_JOBS:
             USER_JOBS[chat_id] = set()
@@ -72,8 +74,8 @@ class DownloadIntentHandler(BaseIntentHandler):
         ])
 
         status_msg = await message.reply_text(
-            f"🔍 Pre-flight check: `{url}`...", 
-            parse_mode="Markdown", 
+            f"🔍 Pre-flight check: `{url}`...",
+            parse_mode="Markdown",
             reply_markup=cancel_keyboard
         )
 
@@ -136,11 +138,13 @@ class DownloadIntentHandler(BaseIntentHandler):
                 size_mib   = size_bytes / 1_048_576
                 self._log.info("Download complete  job=%s  file=%s  size=%.2f MiB", job_id, video_path.name, size_mib)
 
+                saved_local_path: Path | None = None
                 if self._cfg.save_dir:
                     dest = Path(self._cfg.save_dir) / video_path.name
                     Path(self._cfg.save_dir).mkdir(parents=True, exist_ok=True)
                     try:
                         shutil.copy(video_path, dest)
+                        saved_local_path = dest
                         self._log.info("Saved local copy  path=%s", dest)
                     except Exception as exc:
                         self._log.warning("Could not save local copy  err=%s", exc)
@@ -188,7 +192,7 @@ class DownloadIntentHandler(BaseIntentHandler):
                                       f"Will compress then split.")
 
                     await status_msg.edit_text(
-                        f"⚠️ {size_mib:.1f} MiB exceeds limit.\n{reason}\n🔄 Processing…", 
+                        f"⚠️ {size_mib:.1f} MiB exceeds limit.\n{reason}\n🔄 Processing…",
                         reply_markup=cancel_keyboard
                     )
 
@@ -197,7 +201,7 @@ class DownloadIntentHandler(BaseIntentHandler):
                             return
 
                         await status_msg.edit_text(
-                            f"🔄 Compressing to {target_kbps} kbps…", 
+                            f"🔄 Compressing to {target_kbps} kbps…",
                             reply_markup=cancel_keyboard
                         )
 
@@ -258,7 +262,7 @@ class DownloadIntentHandler(BaseIntentHandler):
                             return
 
                         await status_msg.edit_text(
-                            "🔄 Splitting into chunks…", 
+                            "🔄 Splitting into chunks…",
                             reply_markup=cancel_keyboard
                         )
                         chunks, err = await asyncio.get_event_loop().run_in_executor(
@@ -275,6 +279,7 @@ class DownloadIntentHandler(BaseIntentHandler):
                             return
 
                 total_chunks = len(upload_list)
+                split_group_id = f"split:{url}" if total_chunks > 1 else None
                 for i, up_path in enumerate(upload_list):
                     if job_id in CANCELLATIONS:
                         await status_msg.edit_text("❌ Upload cancelled.")
@@ -284,10 +289,10 @@ class DownloadIntentHandler(BaseIntentHandler):
                     up_mib = up_path.stat().st_size / 1_048_576
 
                     await status_msg.edit_text(
-                        f"📤 Uploading{chunk_info} — {up_mib:.1f} MiB…", 
+                        f"📤 Uploading{chunk_info} — {up_mib:.1f} MiB…",
                         reply_markup=cancel_keyboard
                     )
-                    
+
                     escaped_title = markdown_escape(video_path.stem)
                     caption = f"✅ {escaped_title}{chunk_info}"
                     if was_processed:
@@ -297,7 +302,21 @@ class DownloadIntentHandler(BaseIntentHandler):
                         if "part" in up_path.name:
                             caption += f"\n_(lossless split part {i+1}/{total_chunks})_"
 
-                    await self.upload_media(message, context, up_path, caption, "video")
+                    sent_msg = await self.upload_media(message, context, up_path, caption, "video")
+                    self.record_live_catalogue(
+                        chat_id=chat_id,
+                        source_message_id=message_id,
+                        source_url=url,
+                        request_text=text,
+                        request_intent=request_intent,
+                        media_type="video",
+                        file_name=up_path.name,
+                        caption=caption,
+                        info=info,
+                        sent_msg=sent_msg,
+                        local_path=saved_local_path,
+                        split_group_id=split_group_id,
+                    )
 
                 await status_msg.delete()
         finally:
