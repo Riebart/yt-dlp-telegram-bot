@@ -64,16 +64,18 @@ class CatalogueSearcher:
     def parse_query_sync(self, query: str) -> dict[str, Any]:
         try:
             client = ollama.Client(host=self._cfg.ollama_host)
-            response = client.chat(
-                model=self._cfg.ollama_model,
-                messages=[
+            chat_kwargs = {
+                "model": self._cfg.ollama_model,
+                "messages": [
                     {"role": "system", "content": QUERY_SYSTEM_PROMPT},
                     {"role": "user", "content": query},
                 ],
-                options={"temperature": 0},
-                think=False,
-                keep_alive=0,
-            )
+                "options": {"temperature": 0},
+                "think": False,
+            }
+            if self._cfg.ollama_keep_alive is not None:
+                chat_kwargs["keep_alive"] = self._cfg.ollama_keep_alive
+            response = client.chat(**chat_kwargs)
             raw = response["message"]["content"].strip()
             raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
             raw = re.sub(r"\s*```$", "", raw)

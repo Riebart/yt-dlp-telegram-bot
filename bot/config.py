@@ -32,6 +32,13 @@ class Config:
         self.ollama_tcp_port: str = os.environ.get("OLLAMA_LISTEN_TCP_PORT", "11434")
         self.ollama_host: str = os.environ.get("OLLAMA_HOST", f"http://{self.ollama_tcp_host}:{self.ollama_tcp_port}")
         self.ollama_timeout: int = int(os.environ.get("OLLAMA_TIMEOUT", "30"))
+        keep_alive_raw = os.environ.get("OLLAMA_KEEP_ALIVE", "").strip()
+        if not keep_alive_raw:
+            self.ollama_keep_alive: str | int | None = None
+        elif keep_alive_raw.lstrip("-").isdigit():
+            self.ollama_keep_alive = int(keep_alive_raw)
+        else:
+            self.ollama_keep_alive = keep_alive_raw
         self.log_level: str = os.environ.get("LOG_LEVEL", "INFO")
 
         # Catalogue & MTProto History Config
@@ -54,6 +61,11 @@ class Config:
         """Log the current configuration at startup."""
         log.info("yt-dlp Telegram bot starting")
         log.info("MAX_SIZE_MB=%s, COMPRESS_MB=%s", self.max_size_mb, self.compress_mb)
-        log.info("OLLAMA_MODEL=%s, OLLAMA_HOST=%s", self.ollama_model, self.ollama_host)
+        log.info(
+            "OLLAMA_MODEL=%s, OLLAMA_HOST=%s, OLLAMA_KEEP_ALIVE=%s",
+            self.ollama_model,
+            self.ollama_host,
+            self.ollama_keep_alive if self.ollama_keep_alive is not None else "server-default",
+        )
         if not self.allowed_chat_ids:
             log.warning("ALLOWED_CHAT_IDS not set — ANY user can trigger downloads!")

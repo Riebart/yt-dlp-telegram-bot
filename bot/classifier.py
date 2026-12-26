@@ -101,18 +101,18 @@ As new intents are added they will be listed here.
         Returns (intent, reply).  reply is only set for 'unknown'.
         """
         client = ollama.Client(host=self._cfg.ollama_host)
-        response = client.chat(
-            model=self._cfg.ollama_model,
-            messages=[
+        chat_kwargs = {
+            "model": self._cfg.ollama_model,
+            "messages": [
                 {"role": "system", "content": self.SYSTEM_PROMPT},
                 {"role": "user",   "content": text},
             ],
-            options={
-                "temperature": 0
-            },
-            think=False,
-            keep_alive=0
-        )
+            "options": {"temperature": 0},
+            "think": False,
+        }
+        if self._cfg.ollama_keep_alive is not None:
+            chat_kwargs["keep_alive"] = self._cfg.ollama_keep_alive
+        response = client.chat(**chat_kwargs)
         raw = response["message"]["content"].strip()
         self._log.debug("Raw response: %r", raw)
 
