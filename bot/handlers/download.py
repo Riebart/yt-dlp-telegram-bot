@@ -32,7 +32,7 @@ class DownloadIntentHandler(BaseIntentHandler):
       2. Download via yt-dlp
       3. Process (Compress/Split) if over size limit
       4. Upload (all chunks if split) to Telegram
-      5. Record go-forward catalogue metadata in SQLite
+      5. Record go-forward catalogue metadata in SQLite (+ optional vision analysis)
     """
 
     def __init__(self, cfg: Config, downloader: YtdlpDownloader, ffmpeg: FFmpegProcessor, report_handler: ReportSizeIntentHandler = None) -> None:
@@ -42,6 +42,28 @@ class DownloadIntentHandler(BaseIntentHandler):
         self._splitter   = LargeVideoSplitter(cfg, ffmpeg)
         self._log        = log
         self._report_handler = report_handler
+
+    async def _run_auto_vision(self, chat_id: int, media_message_id: int, video_path: Path) -> None:
+        from bot.catalogue.db import CatalogueDB
+        from bot.catalogue.vision import VisionAnalyzer
+
+        try:
+            db = CatalogueDB(self._cfg.catalogue_db_path)
+            item = db.get_item_by_message(chat_id, media_message_id)
+            if not item:
+                return
+            item["local_path"] = str(video_path)
+            analyzer = VisionAnalyzer(self._cfg)
+            res = await analyzer.analyze_item(item, db)
+            if res:
+                self._log.info(
+                    "Auto-vision complete for msg=%s model=%s tags=%d",
+                    media_message_id,
+                    res["model"],
+                    len(res["tags"]),
+                )
+        except Exception as exc:
+            self._log.warning("Auto-vision skipped/failed for msg=%s: %s", media_message_id, exc)
 
     async def handle(self, message, context: ContextTypes.DEFAULT_TYPE, text: str, override_action: str | None = None) -> None:
         import re
@@ -280,6 +302,7 @@ class DownloadIntentHandler(BaseIntentHandler):
 
                 total_chunks = len(upload_list)
                 split_group_id = f"split:{url}" if total_chunks > 1 else None
+                first_sent_msg_id: int | None = None
                 for i, up_path in enumerate(upload_list):
                     if job_id in CANCELLATIONS:
                         await status_msg.edit_text("❌ Upload cancelled.")
@@ -303,6 +326,8 @@ class DownloadIntentHandler(BaseIntentHandler):
                             caption += f"\n_(lossless split part {i+1}/{total_chunks})_"
 
                     sent_msg = await self.upload_media(message, context, up_path, caption, "video")
+                    if first_sent_msg_id is None and sent_msg is not None:
+                        first_sent_msg_id = sent_msg.message_id
                     self.record_live_catalogue(
                         chat_id=chat_id,
                         source_message_id=message_id,
@@ -319,6 +344,14 @@ class DownloadIntentHandler(BaseIntentHandler):
                     )
 
                 await status_msg.delete()
+
+                if self._cfg.vision_enabled and first_sent_msg_id is not None:
+                    if saved_local_path and saved_local_path.exists():
+                        asyncio.create_task(
+                            self._run_auto_vision(chat_id, first_sent_msg_id, saved_local_path)
+                        )
+                    elif video_path.exists():
+                        await self._run_auto_vision(chat_id, first_sent_msg_id, video_path)
         finally:
             USER_JOBS[chat_id].discard(job_id)
             CANCELLATIONS.discard(job_id)

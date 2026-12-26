@@ -60,15 +60,20 @@ Supported intents and their required response shapes:
   {"intent": "search_catalogue"}
       The message has NO URL and the user wants to search, find, or list
       previously downloaded or catalogued videos/audio by artist, performer,
-      tag, genre, keyword, or duration.
+      tag, genre, visual description, keyword, or duration.
       Example: "find my tutorials", "search for Daft Punk",
-      "show me videos tagged comedy", "what videos do I have of ...".
+      "show me videos of a beach", "what videos do I have of ...".
 
   {"intent": "catalogue_detail"}
       The message has NO URL and the user asks for catalogue statistics,
       detailed breakdown, counts by tag/category/URL/metadata completeness,
       or "how many videos do I have".
       Example: "catalogue stats", "show catalogue detail", "what are my top tags".
+
+  {"intent": "catalogue_vision"}
+      The message has NO URL and the user wants to run vision analysis or
+      visual tagging on archived videos.
+      Example: "run vision on my last 10 videos", "analyze archived videos".
 
   {"intent": "catalogue_repair"}
       The message has NO URL and the user wants to retry or repair failed or
@@ -100,6 +105,8 @@ As new intents are added they will be listed here.
         t = text.lower()
         has_url = bool(re.search(r"https?://", t))
         if not has_url:
+            if re.search(r"\b(vision|analyze.{0,15}video|visual.{0,10}tag)\b", t):
+                return "catalogue_vision"
             if re.search(r"\b(repair|retry failed|fix failed)\b", t):
                 return "catalogue_repair"
             if re.search(r"\b(build|rebuild|scan history|index my)\b", t) and re.search(r"\b(catalogue|catalog|history|media|videos)\b", t):
