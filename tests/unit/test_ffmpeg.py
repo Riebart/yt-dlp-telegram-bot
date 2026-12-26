@@ -107,21 +107,24 @@ def test_ffmpeg_compress_to_size_various_branches(mock_ffmpeg, mocker):
     ok, out, err = mock_ffmpeg.compress_to_size(Path("i.mp4"), 1000000, audio_bps=64000)
     assert not ok
     assert "ffmpeg exited 2" in err
-    # Test SIGTERM (Linux cancellation)
+
+    # Test SIGTERM (Linux cancellation mid-encode)
     mocker.patch("sys.platform", "linux")
     mocker.patch("os.setsid", MagicMock(), create=True)
     mocker.patch("os.getpgid", return_value=5678, create=True)
     mock_kill = mocker.patch("os.killpg", create=True)
     
-    mock_popen = mocker.patch("subprocess.Popen")
-    mock_proc = mock_popen.return_value
+    mock_proc = MagicMock()
     mock_proc.pid = 5678
     mock_proc.returncode = 1
     mock_proc.stdout = MagicMock()
-    mock_proc.stdout.readline.return_value = ""
     mock_proc.poll.side_effect = cycle([None, 1])
-    
-    CANCELLATIONS.add(99)
+
+    def launch_and_cancel(*args, **kwargs):
+        CANCELLATIONS.add(99)
+        return mock_proc
+
+    mocker.patch("subprocess.Popen", side_effect=launch_and_cancel)
     
     ok, out, err = mock_ffmpeg.compress_to_size(Path("in.mp4"), 1000000, chat_id=99)
     
@@ -137,17 +140,18 @@ def test_ffmpeg_compress_to_size_win32_cancellation(mock_ffmpeg, mocker):
     mocker.patch("subprocess.CREATE_NEW_PROCESS_GROUP", 0x00000200, create=True)
     mocker.patch.object(mock_ffmpeg, "get_duration", return_value=100)
     
-    mock_popen = mocker.patch("subprocess.Popen")
-    mock_proc = mock_popen.return_value
+    mock_proc = MagicMock()
     mock_proc.pid = 5678
     mock_proc.returncode = 1
     mock_proc.stdout = MagicMock()
-    mock_proc.stdout.readline.return_value = ""
     mock_proc.poll.side_effect = cycle([None, 1])
-    
+
+    def launch_and_cancel(*args, **kwargs):
+        CANCELLATIONS.add(88)
+        return mock_proc
+
+    mocker.patch("subprocess.Popen", side_effect=launch_and_cancel)
     mock_run = mocker.patch("subprocess.run")
-    
-    CANCELLATIONS.add(88)
     
     ok, out, err = mock_ffmpeg.compress_to_size(Path("in.mp4"), 1000000, chat_id=88)
     
@@ -167,14 +171,14 @@ def test_ffmpeg_compress_to_size_cancellation_timeout(mock_ffmpeg, mocker):
     mock_proc.pid = 5678
     mock_proc.returncode = 1
     mock_proc.stdout = MagicMock()
-    mock_proc.stdout.readline.return_value = ""
+    mock_proc.stdout.__enter__.return_value = iter(["out_time_us=1000000\n", "progress=continue\n"])
     mock_proc.poll.side_effect = cycle([None])
     
     mock_run = mocker.patch("subprocess.run")
     
     # Mock time to trigger hard timeout (max_duration = 1200)
     start_time = 1000.0
-    mocker.patch("time.monotonic", side_effect=[start_time, start_time, start_time + 1300, start_time + 1300, start_time + 1300, start_time + 1300])
+    mocker.patch("time.monotonic", side_effect=[start_time, start_time + 1300, start_time + 1300, start_time + 1300])
     
     ok, out, err = mock_ffmpeg.compress_to_size(Path("in.mp4"), 1000000, chat_id=99)
     

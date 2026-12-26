@@ -212,7 +212,7 @@ async def test_bot_router_routing(mock_config, mock_update, mock_context, mocker
     
     await router.handle_message(mock_update, mock_context)
     
-    handler.handle.assert_called_with(mock_update.message, mock_context, "https://example.com")
+    handler.handle.assert_called_with(mock_update.message, mock_context, "https://example.com", override_action=None)
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
@@ -321,8 +321,8 @@ async def test_bot_router_no_handler(mock_config, mock_update, mock_context, moc
     mock_update.message.reply_text.assert_any_call("Decline message")
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_bot_router_handle_cancel_empty(mock_config, mock_update, mock_context):
+    mock_config.allowed_chat_ids = {12345}
     router = BotRouter(mock_config, MagicMock(), {})
     USER_JOBS.clear()
     mock_update.message.chat_id = 12345
@@ -407,8 +407,8 @@ async def test_report_handler_success_no_rec(mock_config, mock_update, mock_cont
     # Verify report content (ignoring specific formatting but checking key elements)
     call_args = status_msg.edit_text.call_args[0][0]
     assert "Test Video" in call_args
-    assert "Duration**: 1m 0s" in call_args
-    assert "Size**: 10.0 MiB" in call_args
+    assert "*Duration*: 1m 0s" in call_args
+    assert "*Size*: 10.0 MiB" in call_args
     assert "Recommendation" not in call_args
 
 @pytest.mark.asyncio
@@ -561,4 +561,3 @@ async def test_error_handler(mocker):
     from bot.utils import error_handler
     await error_handler(MagicMock(), context)
     mock_log.assert_called()
-
