@@ -223,9 +223,27 @@ class DownloadIntentHandler(BaseIntentHandler):
                                 )
                             loop.call_soon_threadsafe(update)
 
-                        ok, compressed, err = await asyncio.get_event_loop().run_in_executor(
-                            None, self._ffmpeg.compress_to_size, video_path,
-                            target_kbps * 1000, self._cfg.audio_bps, None, ffmpeg_progress, chat_id
+                        def ffmpeg_status(note: str):
+                            def update():
+                                loop.create_task(
+                                    status_msg.edit_text(
+                                        f"🔄 Compressing to {target_kbps} kbps…\n{note}",
+                                        reply_markup=cancel_keyboard
+                                    )
+                                )
+                            loop.call_soon_threadsafe(update)
+
+                        ok, compressed, err = await loop.run_in_executor(
+                            None,
+                            lambda: self._ffmpeg.compress_to_size(
+                                video_path,
+                                target_kbps * 1000,
+                                self._cfg.audio_bps,
+                                None,
+                                ffmpeg_progress,
+                                chat_id,
+                                status_callback=ffmpeg_status,
+                            ),
                         )
                         if ok:
                             video_path = compressed

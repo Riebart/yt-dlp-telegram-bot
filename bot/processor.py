@@ -88,9 +88,15 @@ class FFmpegProcessor:
             return None
 
     def _check_qsv_available(self) -> bool:
-        """Check for existence of Intel QSV device."""
-        if sys.platform == "linux" and os.path.exists("/dev/dri/renderD128"):
-            return True
+        """Check for existence and read/write access to the Intel QSV device."""
+        device = "/dev/dri/renderD128"
+        if sys.platform == "linux" and os.path.exists(device):
+            if os.access(device, os.R_OK | os.W_OK):
+                return True
+            self._log.warning(
+                "Intel QSV device %s exists but is not readable/writable by the current user.",
+                device,
+            )
         return False
 
     def compress_to_size(
@@ -102,11 +108,13 @@ class FFmpegProcessor:
         progress_callback: callable = None,
         chat_id: int | None = None,
         depth: int = 0,
+        force_software: bool = False,
+        status_callback: callable = None,
     ) -> tuple[bool, Path | None, str]:
         """
         Re-encode input_path using a target video bitrate.
         """
-        if depth > 1:
+        if depth > 2:
             return False, None, "Maximum compression retry depth exceeded."
 
         duration = self.get_duration(input_path)
@@ -118,11 +126,19 @@ class FFmpegProcessor:
 
         out = output_path or (input_path.parent / f"{input_path.stem}_compressed.mp4")
 
-        use_qsv = self._check_qsv_available()
+        use_qsv = False if force_software else self._check_qsv_available()
         if use_qsv:
             self._log.info("Intel QSV hardware acceleration detected and enabled.")
         else:
-            self._log.warning("Intel QSV not available (missing /dev/dri/renderD128). Falling back to libx264.")
+            if not force_software:
+                self._log.warning(
+                    "Intel QSV not available (missing or inaccessible /dev/dri/renderD128). "
+                    "Falling back to software encoding (libx264)."
+                )
+                if status_callback:
+                    status_callback(
+                        "⚠️ Intel QSV unavailable — falling back to software encoding (libx264)."
+                    )
 
         cmd = [
             self.binary("ffmpeg"), "-y",
@@ -233,11 +249,34 @@ class FFmpegProcessor:
             if proc.returncode == -signal.SIGTERM or (sys.platform == "win32" and proc.returncode == 1):
                  return False, None, "Process was cancelled by user."
 
+            if use_qsv:
+                self._log.warning(
+                    "Intel QSV encoding failed (exit %d); falling back to software encoding (libx264).",
+                    proc.returncode,
+                )
+                if status_callback:
+                    status_callback(
+                        "⚠️ Intel QSV unavailable — falling back to software encoding (libx264)."
+                    )
+                return self.compress_to_size(
+                    input_path,
+                    target_video_bps,
+                    audio_bps=audio_bps,
+                    output_path=output_path,
+                    progress_callback=progress_callback,
+                    chat_id=chat_id,
+                    depth=depth + 1,
+                    force_software=True,
+                    status_callback=status_callback,
+                )
+
             if "-c:a copy" in " ".join(cmd):
                 self._log.warning("ffmpeg copy-audio failed, retrying with aac re-encode...")
                 return self.compress_to_size(input_path, target_video_bps, audio_bps=64000,
                                            output_path=output_path, progress_callback=progress_callback,
-                                           chat_id=chat_id, depth=depth+1)
+                                           chat_id=chat_id, depth=depth+1,
+                                           force_software=force_software,
+                                           status_callback=status_callback)
 
             # ── Diagnostic block: preserve input and emit debug info ──────────────────
             # 1. Save the input file to a permanent debug location outside tmpdir
