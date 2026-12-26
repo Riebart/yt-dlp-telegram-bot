@@ -147,7 +147,7 @@ class BotRouter:
     async def handle_catalogue(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        """Run, resume, reset, or inspect the historical media catalogue task."""
+        """Run, resume, reset, search, or inspect the historical media catalogue."""
         message = update.message
         if message is None:
             return
@@ -165,6 +165,16 @@ class BotRouter:
         subcmd = args[0].lower() if args else "run"
         db = CatalogueDB(self._cfg.catalogue_db_path)
 
+        if subcmd == "find":
+            query = " ".join(args[1:]).strip()
+            search_handler = self._handlers.get("search_catalogue")
+            if search_handler is not None:
+                await search_handler.handle(message, context, query)
+            else:
+                from bot.handlers.search import SearchCatalogueIntentHandler
+                await SearchCatalogueIntentHandler(self._cfg).handle(message, context, query)
+            return
+
         if subcmd == "status":
             stats = db.get_summary_stats(chat_id)
             await message.reply_text(
@@ -172,7 +182,7 @@ class BotRouter:
                 f"Total media: {stats['total']}\n"
                 f"Linked to URL: {stats['linked']} (Unlinked: {stats['unlinked']})\n"
                 f"Metadata fetched: {stats['enriched']} (Unavailable: {stats['unavailable']})\n"
-                f"Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
+                f"Tagged: {stats['tagged']} | Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
                 parse_mode="Markdown",
             )
             return

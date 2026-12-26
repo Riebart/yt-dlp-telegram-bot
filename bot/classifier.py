@@ -57,9 +57,16 @@ Supported intents and their required response shapes:
       be indicated if the user uses
       Example: "how big is this?", "size?", "info", "duration", "stat", "info".
 
+  {"intent": "search_catalogue"}
+      The message has NO URL and the user wants to search, find, or list
+      previously downloaded or catalogued videos/audio by artist, performer,
+      tag, genre, keyword, or duration.
+      Example: "find my tutorials", "search catalogue for Daft Punk",
+      "show me videos tagged comedy".
+
   {"intent": "unknown", "reply": "<one or two friendly sentences>"}
-      Anything else: plain text, questions, non-media URLs (news articles,
-      GitHub repos, Google Docs, product pages), or no URL at all.
+      Anything else: general chat, questions unrelated to media, non-media URLs
+      (news articles, GitHub repos, Google Docs, product pages).
 
 Auto-detection rules for large videos:
 - For videos > 60 minutes: recommend split (preserves quality)
@@ -75,6 +82,9 @@ As new intents are added they will be listed here.
 
     def _keyword_classify(self, text: str) -> str:
         t = text.lower()
+        has_url = bool(re.search(r"https?://", t))
+        if not has_url and re.search(r"\b(find|search|lookup|show me|list my|catalogue|catalog)\b", t):
+            return "search_catalogue"
         if re.search(r'\b(compress|shrink|make.{0,10}smaller|reduce.{0,10}size)\b', t):
             return "large_video_compress"
         if re.search(r'\b(split|chunk|part|divide)\b', t):

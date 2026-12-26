@@ -11,6 +11,7 @@ from bot.catalogue.enricher import MetadataEnricher
 from bot.catalogue.facets import extract_metadata_facets, extract_post_facets
 from bot.catalogue.organizer import MediaCategorizer
 from bot.catalogue.scanner import HistoryScanner
+from bot.catalogue.search import CatalogueSearcher
 from bot.catalogue.task import catalogue_history
 from bot.config import Config
 from bot.handlers.download import DownloadIntentHandler
@@ -105,6 +106,58 @@ def test_catalogue_db_upsert_facets_and_queries(tmp_path):
     db.save_run_checkpoint("run1", 100, 10, "completed", 1, 1, 0, finished=True)
     latest = db.get_latest_run(100)
     assert latest["last_message_id"] == 10
+
+
+@pytest.mark.asyncio
+async def test_catalogue_search_free_text_tags_and_fallback(tmp_path, mocker):
+    db = CatalogueDB(tmp_path / "search.db")
+    db.upsert_media_item(
+        {
+            "chat_id": 100,
+            "media_message_id": 1,
+            "file_name": "daft_punk_live.mp4",
+            "media_type": "video",
+            "post_text": "Concert #electronic",
+            "source_url": "https://example.com/dp",
+            "metadata": {"title": "Daft Punk Live", "duration": 3600, "tags": ["electronic", "french"]},
+        }
+    )
+    db.upsert_media_item(
+        {
+            "chat_id": 100,
+            "media_message_id": 2,
+            "file_name": "short_clip.mp4",
+            "media_type": "video",
+            "post_text": "#comedy",
+            "source_url": "https://example.com/short",
+            "metadata": {"title": "Funny Clip", "duration": 30, "tags": ["comedy"]},
+        }
+    )
+
+    # Direct DB free-text search for artist
+    res = db.search_media(100, keywords=["Daft", "Punk"])
+    assert len(res) == 1
+    assert res[0]["media_message_id"] == 1
+
+    # Longest sort
+    longest = db.search_media(100, sort="longest")
+    assert longest[0]["media_message_id"] == 1
+
+    # CatalogueSearcher with mocked Ollama
+    cfg = Config()
+    searcher = CatalogueSearcher(cfg)
+    mock_client = mocker.patch("ollama.Client").return_value
+    mock_client.chat.return_value = {
+        "message": {
+            "content": json.dumps(
+                {"keywords": ["Daft Punk"], "tags": ["electronic"], "media_type": "video", "sort": "longest", "limit": 5}
+            )
+        }
+    }
+    _, items = await searcher.search(100, "find longest Daft Punk electronic videos", db)
+    assert len(items) == 1
+    formatted = searcher.format_results("Daft Punk", items)
+    assert "Daft Punk Live" in formatted
 
 
 def test_go_forward_live_catalogue_retains_request_intent_and_raw_metadata(tmp_path):
@@ -227,13 +280,12 @@ async def test_enricher_deduplicates_urls_and_merges_facets(tmp_path):
     assert res["total"] == 2
     assert res["enriched"] == 1
     assert res["unavailable"] == 1
-    assert dl.get_info_sync.call_count == 2  # deduplicated shared URL
+    assert dl.get_info_sync.call_count == 2
 
     stats = db.get_summary_stats(100)
     assert stats["enriched"] == 2
     assert stats["unavailable"] == 1
 
-    # Both post_text and yt-dlp metadata tags are queryable
     assert len(db.get_items_by_tag(100, "frompost")) == 2
     assert len(db.get_items_by_tag(100, "genrex")) == 2
 
@@ -276,7 +328,6 @@ def test_media_categorizer_enforces_taxonomy_and_confidence(mocker):
     assert conf == 0.92
     assert title == "Python Tips"
 
-    # Low confidence falls back to Unsorted
     mock_client.chat.return_value = {
         "message": {"content": json.dumps({"category": "Music", "confidence": 0.4, "clean_title": "Amb"})}
     }

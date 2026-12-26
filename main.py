@@ -22,6 +22,7 @@ from bot.router import BotRouter
 from bot.handlers.download import DownloadIntentHandler
 from bot.handlers.audio import AudioIntentHandler
 from bot.handlers.report import ReportSizeIntentHandler
+from bot.handlers.search import SearchCatalogueIntentHandler
 from bot.state import cleanup_cache_task
 from bot.utils import error_handler
 
@@ -57,12 +58,13 @@ def main() -> None:
     # Handlers
     reporter = ReportSizeIntentHandler(cfg, downloader)
     handlers = {
-        "download":           DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
-        "large_video_split":  DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
-        "large_video_compress":  DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
-        "large_video_auto":   DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
-        "report_size":        reporter,
-        "audio":              AudioIntentHandler(cfg, downloader, reporter)
+        "download":             DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
+        "large_video_split":    DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
+        "large_video_compress": DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
+        "large_video_auto":     DownloadIntentHandler(cfg, downloader, ffmpeg, reporter),
+        "report_size":          reporter,
+        "audio":                AudioIntentHandler(cfg, downloader, reporter),
+        "search_catalogue":     SearchCatalogueIntentHandler(cfg),
     }
 
     router = BotRouter(cfg, classifier, handlers, downloader=downloader)

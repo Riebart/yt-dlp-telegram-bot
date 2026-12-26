@@ -90,7 +90,6 @@ class CatalogueDB:
                 );
                 """
             )
-            # Safe migration for existing databases
             existing_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(media_items)").fetchall()
             }
@@ -282,6 +281,77 @@ class CatalogueDB:
                     self._sync_media_tags(conn, r["id"], meta_tags, "metadata")
 
             return cur.rowcount
+
+    def search_media(
+        self,
+        chat_id: int,
+        keywords: list[str] | None = None,
+        tags: list[str] | None = None,
+        media_type: str | None = None,
+        extractor: str | None = None,
+        age_limit_min: int | None = None,
+        sort: str = "newest",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Parameterized free-text + facet search over media_items and media_tags."""
+        clauses = ["m.chat_id = ?"]
+        params: list[Any] = [chat_id]
+
+        if media_type in ("video", "audio"):
+            clauses.append("m.media_type = ?")
+            params.append(media_type)
+
+        if extractor:
+            clauses.append("LOWER(COALESCE(m.extractor, '')) LIKE ?")
+            params.append(f"%{extractor.strip().lower()}%")
+
+        if age_limit_min is not None:
+            clauses.append("COALESCE(m.age_limit, 0) >= ?")
+            params.append(int(age_limit_min))
+
+        for tag in tags or []:
+            norm = tag.strip().lower()
+            if not norm:
+                continue
+            clauses.append(
+                "EXISTS (SELECT 1 FROM media_tags t WHERE t.media_item_id = m.id AND t.tag LIKE ?)"
+            )
+            params.append(f"%{norm}%")
+
+        for kw in keywords or []:
+            norm = kw.strip().lower()
+            if not norm:
+                continue
+            like = f"%{norm}%"
+            clauses.append(
+                "("
+                "LOWER(COALESCE(m.file_name, '')) LIKE ? OR "
+                "LOWER(COALESCE(m.post_text, '')) LIKE ? OR "
+                "LOWER(COALESCE(m.request_text, '')) LIKE ? OR "
+                "LOWER(COALESCE(m.source_url, '')) LIKE ? OR "
+                "LOWER(COALESCE(m.metadata_json, '')) LIKE ? OR "
+                "LOWER(COALESCE(m.tags_json, '')) LIKE ?"
+                ")"
+            )
+            params.extend([like, like, like, like, like, like])
+
+        order_by = "m.media_message_id DESC"
+        if sort == "oldest":
+            order_by = "m.media_message_id ASC"
+        elif sort == "longest":
+            order_by = "CAST(COALESCE(json_extract(m.metadata_json, '$.duration'), 0) AS REAL) DESC, m.media_message_id DESC"
+
+        sql = f"""
+            SELECT m.* FROM media_items m
+            WHERE {' AND '.join(clauses)}
+            ORDER BY {order_by}
+            LIMIT ?
+        """
+        params.append(max(1, min(50, int(limit))))
+
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
 
     def get_items_by_tag(self, chat_id: int, tag: str, limit: int = 100) -> list[dict[str, Any]]:
         norm = tag.strip().lower()
