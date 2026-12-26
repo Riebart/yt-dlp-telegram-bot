@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from bot.catalogue.facets import extract_metadata_facets, extract_post_facets, merge_facets
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -42,6 +44,9 @@ class CatalogueDB:
                     split_group_id TEXT,
                     metadata_status TEXT NOT NULL DEFAULT 'pending',
                     metadata_json TEXT,
+                    tags_json TEXT,
+                    age_limit INTEGER,
+                    extractor TEXT,
                     category TEXT,
                     category_confidence REAL,
                     local_path TEXT,
@@ -58,6 +63,17 @@ class CatalogueDB:
                 CREATE INDEX IF NOT EXISTS idx_media_source_url
                     ON media_items(source_url);
 
+                CREATE TABLE IF NOT EXISTS media_tags (
+                    media_item_id INTEGER NOT NULL,
+                    tag TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'post',
+                    PRIMARY KEY (media_item_id, tag),
+                    FOREIGN KEY (media_item_id) REFERENCES media_items(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_media_tags_tag
+                    ON media_tags(tag);
+
                 CREATE TABLE IF NOT EXISTS catalogue_runs (
                     run_id TEXT PRIMARY KEY,
                     chat_id INTEGER NOT NULL,
@@ -71,9 +87,42 @@ class CatalogueDB:
                 );
                 """
             )
+            # Safe migration for existing databases created before facet columns existed
+            existing_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(media_items)").fetchall()
+            }
+            for col_def in (
+                ("tags_json", "TEXT"),
+                ("age_limit", "INTEGER"),
+                ("extractor", "TEXT"),
+            ):
+                if col_def[0] not in existing_cols:
+                    conn.execute(f"ALTER TABLE media_items ADD COLUMN {col_def[0]} {col_def[1]}")
+
+    def _sync_media_tags(
+        self,
+        conn: sqlite3.Connection,
+        item_id: int,
+        tags: list[str],
+        source: str,
+    ) -> None:
+        if not tags:
+            return
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO media_tags (media_item_id, tag, source)
+            VALUES (?, ?, ?)
+            """,
+            [(item_id, t, source) for t in tags],
+        )
 
     def upsert_media_item(self, item: dict[str, Any]) -> None:
         now = _utc_now()
+        post_tags = extract_post_facets(item.get("post_text"))
+        explicit_tags = item.get("tags") or []
+        merged_tags = merge_facets(post_tags, explicit_tags)
+        tags_json = json.dumps(merged_tags) if merged_tags else None
+
         with self._connect() as conn:
             conn.execute(
                 """
@@ -81,12 +130,14 @@ class CatalogueDB:
                     chat_id, media_message_id, file_unique_id, file_name,
                     media_type, post_text, posted_at, source_message_id,
                     source_url, link_match_method, split_group_id,
-                    metadata_status, metadata_json, sync_status, updated_at
+                    metadata_status, metadata_json, tags_json, age_limit,
+                    extractor, sync_status, updated_at
                 ) VALUES (
                     :chat_id, :media_message_id, :file_unique_id, :file_name,
                     :media_type, :post_text, :posted_at, :source_message_id,
                     :source_url, :link_match_method, :split_group_id,
-                    :metadata_status, :metadata_json, :sync_status, :updated_at
+                    :metadata_status, :metadata_json, :tags_json, :age_limit,
+                    :extractor, :sync_status, :updated_at
                 )
                 ON CONFLICT(chat_id, media_message_id) DO UPDATE SET
                     file_unique_id = COALESCE(excluded.file_unique_id, media_items.file_unique_id),
@@ -99,6 +150,9 @@ class CatalogueDB:
                         ELSE media_items.link_match_method
                     END,
                     split_group_id = COALESCE(excluded.split_group_id, media_items.split_group_id),
+                    tags_json = COALESCE(excluded.tags_json, media_items.tags_json),
+                    age_limit = COALESCE(excluded.age_limit, media_items.age_limit),
+                    extractor = COALESCE(excluded.extractor, media_items.extractor),
                     updated_at = excluded.updated_at
                 """,
                 {
@@ -115,10 +169,20 @@ class CatalogueDB:
                     "split_group_id": item.get("split_group_id"),
                     "metadata_status": item.get("metadata_status", "pending" if item.get("source_url") else "unavailable"),
                     "metadata_json": json.dumps(item["metadata"]) if isinstance(item.get("metadata"), dict) else item.get("metadata_json"),
+                    "tags_json": tags_json,
+                    "age_limit": item.get("age_limit"),
+                    "extractor": item.get("extractor"),
                     "sync_status": item.get("sync_status", "discovered"),
                     "updated_at": now,
                 },
             )
+            if merged_tags:
+                row = conn.execute(
+                    "SELECT id FROM media_items WHERE chat_id = ? AND media_message_id = ?",
+                    (item["chat_id"], item["media_message_id"]),
+                ).fetchone()
+                if row:
+                    self._sync_media_tags(conn, row["id"], merged_tags, "post")
 
     def get_pending_metadata_items(self, chat_id: int, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -144,20 +208,76 @@ class CatalogueDB:
         now = _utc_now()
         meta_str = json.dumps(metadata) if metadata is not None else None
         sync_status = "catalogued" if status in ("fetched", "unavailable") else "discovered"
+        meta_tags, age_limit, extractor = extract_metadata_facets(metadata)
+
         with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, tags_json FROM media_items WHERE chat_id = ? AND source_url = ?",
+                (chat_id, source_url),
+            ).fetchall()
+
             cur = conn.execute(
                 """
                 UPDATE media_items
                 SET metadata_status = ?,
                     metadata_json = COALESCE(?, metadata_json),
+                    age_limit = COALESCE(?, age_limit),
+                    extractor = COALESCE(?, extractor),
                     sync_status = CASE WHEN sync_status = 'discovered' THEN ? ELSE sync_status END,
                     error_message = ?,
                     updated_at = ?
                 WHERE chat_id = ? AND source_url = ?
                 """,
-                (status, meta_str, sync_status, error, now, chat_id, source_url),
+                (status, meta_str, age_limit, extractor, sync_status, error, now, chat_id, source_url),
             )
+
+            if meta_tags:
+                for r in rows:
+                    existing = []
+                    if r["tags_json"]:
+                        try:
+                            existing = json.loads(r["tags_json"])
+                        except json.JSONDecodeError:
+                            existing = []
+                    combined = merge_facets(existing, meta_tags)
+                    conn.execute(
+                        "UPDATE media_items SET tags_json = ? WHERE id = ?",
+                        (json.dumps(combined), r["id"]),
+                    )
+                    self._sync_media_tags(conn, r["id"], meta_tags, "metadata")
+
             return cur.rowcount
+
+    def get_items_by_tag(self, chat_id: int, tag: str, limit: int = 100) -> list[dict[str, Any]]:
+        norm = tag.strip().lower()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.* FROM media_items m
+                JOIN media_tags t ON t.media_item_id = m.id
+                WHERE m.chat_id = ? AND t.tag = ?
+                ORDER BY m.media_message_id ASC
+                LIMIT ?
+                """,
+                (chat_id, norm, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_top_tags(self, chat_id: int, limit: int = 25) -> list[tuple[str, int]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.tag, COUNT(*) AS cnt
+                FROM media_tags t
+                JOIN media_items m ON m.id = t.media_item_id
+                WHERE m.chat_id = ?
+                GROUP BY t.tag
+                ORDER BY cnt DESC, t.tag ASC
+                LIMIT ?
+                """,
+                (chat_id, limit),
+            ).fetchall()
+            return [(r["tag"], int(r["cnt"])) for r in rows]
 
     def get_uncategorized_items(self, chat_id: int, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -271,6 +391,7 @@ class CatalogueDB:
                     SUM(CASE WHEN source_url IS NULL THEN 1 ELSE 0 END) AS unlinked,
                     SUM(CASE WHEN metadata_status = 'fetched' THEN 1 ELSE 0 END) AS enriched,
                     SUM(CASE WHEN metadata_status = 'unavailable' THEN 1 ELSE 0 END) AS unavailable,
+                    SUM(CASE WHEN tags_json IS NOT NULL THEN 1 ELSE 0 END) AS tagged,
                     SUM(CASE WHEN category IS NOT NULL THEN 1 ELSE 0 END) AS categorized,
                     SUM(CASE WHEN sync_status = 'sorted' THEN 1 ELSE 0 END) AS sorted
                 FROM media_items

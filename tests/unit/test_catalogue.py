@@ -7,11 +7,11 @@ import pytest
 
 from bot.catalogue.db import CatalogueDB
 from bot.catalogue.enricher import MetadataEnricher
+from bot.catalogue.facets import extract_metadata_facets, extract_post_facets
 from bot.catalogue.organizer import MediaCategorizer
 from bot.catalogue.scanner import HistoryScanner
 from bot.catalogue.task import catalogue_history
 from bot.config import Config
-from bot.state import CANCELLATIONS
 
 
 async def _async_iter(items):
@@ -45,7 +45,31 @@ def _make_text_msg(msg_id, text, ts=1700000000):
     )
 
 
-def test_catalogue_db_upsert_and_stats(tmp_path):
+def test_facet_extraction_from_post_text_and_metadata():
+    post = "Great clip [POV, Amateur] #solo #hd_video [1080p]\nTags: vintage, indie"
+    post_tags = extract_post_facets(post)
+    assert "solo" in post_tags
+    assert "hd video" in post_tags
+    assert "pov" in post_tags
+    assert "amateur" in post_tags
+    assert "vintage" in post_tags
+    assert "1080p" not in post_tags
+
+    meta = {
+        "age_limit": 18,
+        "extractor": "CustomSite",
+        "tags": ["Amateur", "4K"],
+        "categories": ["Clips"],
+        "cast": ["Performer A"],
+    }
+    meta_tags, age_limit, extractor = extract_metadata_facets(meta)
+    assert age_limit == 18
+    assert extractor == "CustomSite"
+    assert "amateur" in meta_tags
+    assert "performer a" in meta_tags
+
+
+def test_catalogue_db_upsert_facets_and_queries(tmp_path):
     db = CatalogueDB(tmp_path / "cat.db")
     db.upsert_media_item(
         {
@@ -53,7 +77,7 @@ def test_catalogue_db_upsert_and_stats(tmp_path):
             "media_message_id": 10,
             "file_name": "vid.mp4",
             "media_type": "video",
-            "post_text": "Cool clip",
+            "post_text": "Cool clip #synthwave [Retro]",
             "source_url": "https://example.com/1",
             "link_match_method": "reply",
         }
@@ -64,12 +88,17 @@ def test_catalogue_db_upsert_and_stats(tmp_path):
             "chat_id": 100,
             "media_message_id": 10,
             "media_type": "video",
-            "post_text": "Cool clip",
+            "post_text": "Cool clip #synthwave [Retro]",
         }
     )
     stats = db.get_summary_stats(100)
     assert stats["total"] == 1
     assert stats["linked"] == 1
+    assert stats["tagged"] == 1
+
+    by_tag = db.get_items_by_tag(100, "synthwave")
+    assert len(by_tag) == 1
+    assert by_tag[0]["media_message_id"] == 10
 
     db.save_run_checkpoint("run1", 100, 10, "completed", 1, 1, 0, finished=True)
     latest = db.get_latest_run(100)
@@ -83,8 +112,8 @@ async def test_scanner_correlates_reply_caption_proximity_and_split(tmp_path):
 
     messages = [
         _make_text_msg(1, "https://example.com/reply_vid", ts=1700000000),
-        _make_video_msg(2, "✅ Reply Video", reply_to=1, file_name="reply.mp4", ts=1700000010),
-        _make_video_msg(3, "Check https://example.com/caption_vid", file_name="cap.mp4", ts=1700000020),
+        _make_video_msg(2, "✅ Reply Video #comedy", reply_to=1, file_name="reply.mp4", ts=1700000010),
+        _make_video_msg(3, "Check https://example.com/caption_vid [Tutorial]", file_name="cap.mp4", ts=1700000020),
         _make_text_msg(4, "https://example.com/prox_vid", ts=1700000100),
         _make_video_msg(5, "✅ Prox Video (part 1/2)", file_name="prox_part001.mp4", ts=1700000120),
         _make_video_msg(6, "✅ Prox Video (part 2/2)", file_name="prox_part002.mp4", ts=1700000125),
@@ -100,10 +129,12 @@ async def test_scanner_correlates_reply_caption_proximity_and_split(tmp_path):
     assert by_id[3]["link_match_method"] == "caption"
     assert by_id[5]["link_match_method"] == "proximity"
     assert by_id[5]["split_group_id"] == by_id[6]["split_group_id"]
+    assert len(db.get_items_by_tag(100, "comedy")) == 1
+    assert len(db.get_items_by_tag(100, "tutorial")) == 1
 
 
 @pytest.mark.asyncio
-async def test_enricher_deduplicates_urls_and_handles_unavailable(tmp_path):
+async def test_enricher_deduplicates_urls_and_merges_facets(tmp_path):
     db = CatalogueDB(tmp_path / "cat.db")
     for mid in (1, 2):
         db.upsert_media_item(
@@ -111,6 +142,7 @@ async def test_enricher_deduplicates_urls_and_handles_unavailable(tmp_path):
                 "chat_id": 100,
                 "media_message_id": mid,
                 "media_type": "video",
+                "post_text": "#frompost",
                 "source_url": "https://example.com/shared",
                 "link_match_method": "proximity",
             }
@@ -129,7 +161,14 @@ async def test_enricher_deduplicates_urls_and_handles_unavailable(tmp_path):
 
     def fake_info(url):
         if "shared" in url:
-            return True, "", {"title": "Shared Title", "uploader": "Chan", "duration": 90}
+            return True, "", {
+                "title": "Shared Title",
+                "uploader": "Chan",
+                "duration": 90,
+                "age_limit": 18,
+                "extractor": "AdultHost",
+                "tags": ["GenreX", "GenreY"],
+            }
         return False, "ERROR: Video unavailable", {}
 
     dl.get_info_sync.side_effect = fake_info
@@ -144,6 +183,10 @@ async def test_enricher_deduplicates_urls_and_handles_unavailable(tmp_path):
     stats = db.get_summary_stats(100)
     assert stats["enriched"] == 2
     assert stats["unavailable"] == 1
+
+    # Both post_text and yt-dlp metadata tags are queryable
+    assert len(db.get_items_by_tag(100, "frompost")) == 2
+    assert len(db.get_items_by_tag(100, "genrex")) == 2
 
 
 @pytest.mark.asyncio

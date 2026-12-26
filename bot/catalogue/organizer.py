@@ -47,10 +47,20 @@ class MediaCategorizer:
             except json.JSONDecodeError:
                 meta = {}
 
+        extracted_tags = []
+        if item.get("tags_json"):
+            try:
+                extracted_tags = json.loads(item["tags_json"])
+            except json.JSONDecodeError:
+                extracted_tags = []
+
         payload = {
             "media_type": item.get("media_type"),
             "file_name": item.get("file_name"),
             "post_text": (item.get("post_text") or "")[:500],
+            "facets": extracted_tags[:25],
+            "age_limit": item.get("age_limit") or meta.get("age_limit"),
+            "extractor": item.get("extractor") or meta.get("extractor"),
             "title": meta.get("title"),
             "uploader": meta.get("uploader") or meta.get("channel"),
             "tags": meta.get("tags", [])[:15],
