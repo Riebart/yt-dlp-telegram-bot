@@ -1,5 +1,5 @@
 #!/bin/bash
-docker build -t riebot-tg:latest .
+docker build --no-cache -t riebot-tg:latest
 rm -r `pwd`/ollama.sock
 socat UNIX-LISTEN:`pwd`/ollama.sock,fork,mode=600,unlink-early TCP:127.0.0.1:11434 &
 docker run --env-file ./.env -d \
