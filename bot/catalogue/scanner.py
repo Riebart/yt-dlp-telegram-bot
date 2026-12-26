@@ -205,17 +205,31 @@ class HistoryScanner:
         resume_from_msg_id: int | None = None,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[int, int], Any] | None = None,
+        target_entity: str | int | None = None,
     ) -> dict[str, int]:
         from telethon.errors import FloodWaitError
 
         client = self._build_client()
         async with client:
+            # In a 1-on-1 DM with the bot, chat_id is the user's own ID.
+            # Telethon is logged in as that user, so passing chat_id would scan
+            # Saved Messages instead of the DM with the bot.
+            entity: str | int = chat_id
+            me = await client.get_me()
+            if me and chat_id == me.id and target_entity is not None:
+                entity = target_entity
+                self._log.info(
+                    "DM detected (chat_id==me.id=%s); scanning bot entity=%r instead of Saved Messages",
+                    chat_id,
+                    entity,
+                )
+
             while True:
                 try:
                     kwargs: dict[str, Any] = {"reverse": True}
                     if resume_from_msg_id:
                         kwargs["min_id"] = resume_from_msg_id
-                    messages_iter = client.iter_messages(chat_id, **kwargs)
+                    messages_iter = client.iter_messages(entity, **kwargs)
                     return await self.scan_messages(
                         chat_id=chat_id,
                         db=db,

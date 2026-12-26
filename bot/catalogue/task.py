@@ -23,6 +23,7 @@ async def catalogue_history(
     resume: bool = True,
     job_id: str | None = None,
     progress_callback: Callable[[str], Any] | None = None,
+    target_entity: str | int | None = None,
 ) -> dict[str, Any]:
     """
     Callable async task that scans historical Telegram media, correlates each video
@@ -59,6 +60,7 @@ async def catalogue_history(
                 if progress_callback
                 else None
             ),
+            target_entity=target_entity,
         )
 
         if scan_stats.get("cancelled") or _is_cancelled():

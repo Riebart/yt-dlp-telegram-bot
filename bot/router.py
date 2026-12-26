@@ -202,6 +202,10 @@ class BotRouter:
         def _progress(text: str) -> None:
             loop.create_task(status_msg.edit_text(text, reply_markup=cancel_keyboard))
 
+        bot_entity = None
+        if getattr(context, "bot", None) is not None:
+            bot_entity = getattr(context.bot, "username", None) or getattr(context.bot, "id", None)
+
         try:
             result = await catalogue_history(
                 chat_id=chat_id,
@@ -211,6 +215,7 @@ class BotRouter:
                 resume=(subcmd != "fresh"),
                 job_id=job_id,
                 progress_callback=_progress,
+                target_entity=bot_entity,
             )
             if result.get("status") == "cancelled":
                 await status_msg.edit_text("❌ Catalogue task cancelled. Progress was checkpointed.")
