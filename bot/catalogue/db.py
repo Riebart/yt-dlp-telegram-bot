@@ -47,6 +47,7 @@ class CatalogueDB:
                     metadata_status TEXT NOT NULL DEFAULT 'pending',
                     metadata_json TEXT,
                     raw_metadata_json TEXT,
+                    vision_description TEXT,
                     tags_json TEXT,
                     age_limit INTEGER,
                     extractor TEXT,
@@ -77,6 +78,21 @@ class CatalogueDB:
                 CREATE INDEX IF NOT EXISTS idx_media_tags_tag
                     ON media_tags(tag);
 
+                CREATE TABLE IF NOT EXISTS media_vision_analyses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    media_item_id INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    frame_count INTEGER NOT NULL,
+                    description TEXT,
+                    tags_json TEXT,
+                    raw_response TEXT,
+                    analyzed_at TEXT NOT NULL,
+                    FOREIGN KEY (media_item_id) REFERENCES media_items(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_media_vision_item
+                    ON media_vision_analyses(media_item_id);
+
                 CREATE TABLE IF NOT EXISTS catalogue_runs (
                     run_id TEXT PRIMARY KEY,
                     chat_id INTEGER NOT NULL,
@@ -100,6 +116,7 @@ class CatalogueDB:
                 ("request_text", "TEXT"),
                 ("request_intent", "TEXT"),
                 ("raw_metadata_json", "TEXT"),
+                ("vision_description", "TEXT"),
             ):
                 if col_def[0] not in existing_cols:
                     conn.execute(f"ALTER TABLE media_items ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -215,6 +232,85 @@ class CatalogueDB:
                     self._sync_media_tags(conn, row["id"], merge_facets(post_tags, req_tags, explicit_tags), "post")
                     self._sync_media_tags(conn, row["id"], meta_tags, "metadata")
 
+    def get_item_by_message(self, chat_id: int, media_message_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM media_items WHERE chat_id = ? AND media_message_id = ?",
+                (chat_id, media_message_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def save_vision_analysis(
+        self,
+        media_item_id: int,
+        model: str,
+        frame_count: int,
+        description: str,
+        tags: list[str],
+        raw_response: str | None = None,
+    ) -> None:
+        now = _utc_now()
+        clean_tags = merge_facets(tags)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO media_vision_analyses (
+                    media_item_id, model, frame_count, description,
+                    tags_json, raw_response, analyzed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    media_item_id,
+                    model,
+                    int(frame_count),
+                    description,
+                    json.dumps(clean_tags) if clean_tags else None,
+                    raw_response,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT tags_json FROM media_items WHERE id = ?",
+                (media_item_id,),
+            ).fetchone()
+            existing = []
+            if row and row["tags_json"]:
+                try:
+                    existing = json.loads(row["tags_json"])
+                except json.JSONDecodeError:
+                    existing = []
+            combined = merge_facets(existing, clean_tags)
+            conn.execute(
+                """
+                UPDATE media_items
+                SET vision_description = ?,
+                    tags_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (description or None, json.dumps(combined) if combined else None, now, media_item_id),
+            )
+            self._sync_media_tags(conn, media_item_id, clean_tags, "vision")
+
+    def get_unprocessed_vision_items(self, chat_id: int, limit: int = 1) -> list[dict[str, Any]]:
+        """Return the most recent `limit` archived videos not yet processed with vision."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.* FROM media_items m
+                WHERE m.chat_id = ?
+                  AND m.media_type = 'video'
+                  AND m.local_path IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM media_vision_analyses v WHERE v.media_item_id = m.id
+                  )
+                ORDER BY m.media_message_id DESC
+                LIMIT ?
+                """,
+                (chat_id, max(1, int(limit))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_pending_metadata_items(self, chat_id: int, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -321,7 +417,7 @@ class CatalogueDB:
         sort: str = "newest",
         limit: int = 10,
     ) -> list[dict[str, Any]]:
-        """Parameterized free-text + facet search over media_items and media_tags."""
+        """Parameterized free-text + facet search over media_items, vision_description, and media_tags."""
         clauses = ["m.chat_id = ?"]
         params: list[Any] = [chat_id]
 
@@ -358,10 +454,11 @@ class CatalogueDB:
                 "LOWER(COALESCE(m.request_text, '')) LIKE ? OR "
                 "LOWER(COALESCE(m.source_url, '')) LIKE ? OR "
                 "LOWER(COALESCE(m.metadata_json, '')) LIKE ? OR "
+                "LOWER(COALESCE(m.vision_description, '')) LIKE ? OR "
                 "LOWER(COALESCE(m.tags_json, '')) LIKE ?"
                 ")"
             )
-            params.extend([like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like])
 
         order_by = "m.media_message_id DESC"
         if sort == "oldest":
@@ -565,6 +662,7 @@ class CatalogueDB:
                     SUM(CASE WHEN metadata_status = 'fetched' THEN 1 ELSE 0 END) AS enriched,
                     SUM(CASE WHEN metadata_status = 'failed' THEN 1 ELSE 0 END) AS failed,
                     SUM(CASE WHEN metadata_status = 'unavailable' THEN 1 ELSE 0 END) AS unavailable,
+                    SUM(CASE WHEN vision_description IS NOT NULL THEN 1 ELSE 0 END) AS vision_analyzed,
                     SUM(CASE WHEN tags_json IS NOT NULL THEN 1 ELSE 0 END) AS tagged,
                     SUM(CASE WHEN category IS NOT NULL THEN 1 ELSE 0 END) AS categorized,
                     SUM(CASE WHEN sync_status = 'sorted' THEN 1 ELSE 0 END) AS sorted

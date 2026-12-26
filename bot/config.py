@@ -39,6 +39,13 @@ class Config:
             self.ollama_keep_alive = int(keep_alive_raw)
         else:
             self.ollama_keep_alive = keep_alive_raw
+
+        # Vision Metadata Extraction Config
+        self.ollama_vision_model: str = os.environ.get("OLLAMA_VISION_MODEL", "qwen3-vl:2b")
+        self.vision_enabled: bool = os.environ.get("VISION_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+        self.vision_frame_count: int = int(os.environ.get("VISION_FRAME_COUNT", "4"))
+        self.vision_timeout: int = int(os.environ.get("VISION_TIMEOUT", "120"))
+
         self.log_level: str = os.environ.get("LOG_LEVEL", "INFO")
 
         # Catalogue & MTProto History Config
@@ -66,6 +73,12 @@ class Config:
             self.ollama_model,
             self.ollama_host,
             self.ollama_keep_alive if self.ollama_keep_alive is not None else "server-default",
+        )
+        log.info(
+            "VISION_ENABLED=%s, OLLAMA_VISION_MODEL=%s, VISION_FRAME_COUNT=%s",
+            self.vision_enabled,
+            self.ollama_vision_model,
+            self.vision_frame_count,
         )
         if not self.allowed_chat_ids:
             log.warning("ALLOWED_CHAT_IDS not set — ANY user can trigger downloads!")

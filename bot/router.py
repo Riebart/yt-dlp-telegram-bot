@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 import uuid
 from typing import Any
@@ -21,9 +22,10 @@ EXPLICIT_VIDEO_INTENTS = {
 
 CATALOGUE_HELP_TEXT = (
     "📚 *Catalogue Commands*\n"
-    "- `/catalogue <query>` or `/catalogue find <query>` — Search by artist, tag, keyword, or natural language\n"
+    "- `/catalogue <query>` or `/catalogue find <query>` — Search by artist, tag, visual description, keyword, or natural language\n"
     "- `/catalogue detail` — Detailed breakdown by metadata completeness, URL link method, extractor, category, and top tags\n"
     "- `/catalogue status` — Quick summary counts\n"
+    "- `/catalogue vision [N]` — Run vision analysis on the most recent N archived videos not yet analyzed (default 1)\n"
     "- `/catalogue repair` — Retry failed or rate-limited metadata fetches (skips history scan)\n"
     "- `/catalogue build` — Scan Telegram history and enrich metadata (`build fresh` to ignore checkpoint)\n"
     "- `/catalogue reset` — Clear scan checkpoint\n"
@@ -31,6 +33,7 @@ CATALOGUE_HELP_TEXT = (
     "💬 *Natural Language (no command needed):*\n"
     "- _\"find my longest comedy videos\"_\n"
     "- _\"show catalogue detail\"_\n"
+    "- _\"run vision on my last 5 videos\"_\n"
     "- _\"repair failed metadata\"_\n"
     "- _\"build catalogue\"_"
 )
@@ -123,6 +126,11 @@ class BotRouter:
         if intent == "catalogue_build":
             await self._run_catalogue_build(message, context, resume=True)
             return
+        if intent == "catalogue_vision":
+            m = re.search(r"\b(\d+)\b", text)
+            limit = int(m.group(1)) if m else 1
+            await self._run_catalogue_vision(message, limit=limit)
+            return
 
         # Dispatch
         handler = self._handlers.get(intent)
@@ -182,7 +190,7 @@ class BotRouter:
 
         lines = [
             "📊 *Catalogue Detail*",
-            f"Total media: {s['total']} | Linked: {s['linked']} | Unlinked: {s['unlinked']}",
+            f"Total media: {s['total']} | Linked: {s['linked']} | Unlinked: {s['unlinked']} | Vision analyzed: {s['vision_analyzed']}",
             "",
             "*Metadata completeness:*",
         ]
@@ -208,6 +216,56 @@ class BotRouter:
             lines.append(f"\n*Top tags:*\n{tag_str}")
 
         await message.reply_text("\n".join(lines)[:4000], parse_mode="Markdown")
+
+    async def _run_catalogue_vision(self, message, limit: int = 1) -> None:
+        from bot.catalogue.db import CatalogueDB
+        from bot.catalogue.vision import VisionAnalyzer
+
+        chat_id = message.chat_id
+        db = CatalogueDB(self._cfg.catalogue_db_path)
+        items = db.get_unprocessed_vision_items(chat_id, limit=max(1, min(100, limit)))
+        if not items:
+            await message.reply_text("ℹ️ No unprocessed archived videos found for vision analysis.")
+            return
+
+        job_id = f"catvis_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        USER_JOBS.setdefault(chat_id, set()).add(job_id)
+        cancel_keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"cn:{job_id}")]
+        ])
+        status_msg = await message.reply_text(
+            f"👁️ Running vision analysis (`{self._cfg.ollama_vision_model}`, {self._cfg.vision_frame_count} frames) on {len(items)} video(s)…",
+            parse_mode="Markdown",
+            reply_markup=cancel_keyboard,
+        )
+
+        analyzer = VisionAnalyzer(self._cfg)
+        analyzed = 0
+        failed = 0
+        try:
+            for idx, item in enumerate(items, 1):
+                if job_id in CANCELLATIONS:
+                    await status_msg.edit_text(f"❌ Vision analysis cancelled ({analyzed}/{len(items)} done).")
+                    return
+                try:
+                    res = await analyzer.analyze_item(item, db)
+                    if res is not None:
+                        analyzed += 1
+                    else:
+                        failed += 1
+                except Exception as exc:
+                    self._log.warning("Vision failed for item %s: %s", item.get("id"), exc)
+                    failed += 1
+                await status_msg.edit_text(
+                    f"👁️ Vision analysis: {idx}/{len(items)} ({analyzed} analyzed, {failed} failed)…",
+                    reply_markup=cancel_keyboard,
+                )
+            await status_msg.edit_text(
+                f"✅ Vision analysis complete! Analyzed: {analyzed} | Failed/missing: {failed}"
+            )
+        finally:
+            USER_JOBS[chat_id].discard(job_id)
+            CANCELLATIONS.discard(job_id)
 
     async def _run_catalogue_repair(self, message) -> None:
         from bot.catalogue.db import CatalogueDB
@@ -325,7 +383,7 @@ class BotRouter:
     async def handle_catalogue(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        """Default `/catalogue <query>` to find; support build, detail, status, repair, reset, help."""
+        """Default `/catalogue <query>` to find; support build, vision, detail, status, repair, reset, help."""
         message = update.message
         if message is None:
             return
@@ -357,7 +415,7 @@ class BotRouter:
                 f"Total media: {stats['total']}\n"
                 f"Linked to URL: {stats['linked']} (Unlinked: {stats['unlinked']})\n"
                 f"Metadata fetched: {stats['enriched']} | Failed (retryable): {stats['failed']} | Unavailable: {stats['unavailable']}\n"
-                f"Tagged: {stats['tagged']} | Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
+                f"Vision analyzed: {stats['vision_analyzed']} | Tagged: {stats['tagged']} | Categorized: {stats['categorized']} | Sorted: {stats['sorted']}",
                 parse_mode="Markdown",
             )
             return
@@ -374,6 +432,13 @@ class BotRouter:
 
         if subcmd == "repair":
             await self._run_catalogue_repair(message)
+            return
+
+        if subcmd == "vision":
+            limit = 1
+            if len(args) > 1 and args[1].isdigit():
+                limit = int(args[1])
+            await self._run_catalogue_vision(message, limit=limit)
             return
 
         if subcmd == "build":
