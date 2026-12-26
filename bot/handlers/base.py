@@ -76,4 +76,5 @@ class BaseIntentHandler(abc.ABC):
         message,
         context: ContextTypes.DEFAULT_TYPE,
         text: str,
+        override_action: str | None = None,
     ) -> None: ...

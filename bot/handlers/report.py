@@ -26,7 +26,7 @@ class ReportSizeIntentHandler(BaseIntentHandler):
         self._downloader = downloader
         self._log        = log
 
-    async def handle(self, message, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    async def handle(self, message, context: ContextTypes.DEFAULT_TYPE, text: str, override_action: str | None = None) -> None:
         import re
         URL_RE = re.compile(r'''https?://[^\s<>"'{}|\^`\[\]]+''')
         urls = URL_RE.findall(text)

@@ -39,8 +39,13 @@ def _setup_logging(level: str) -> logging.Logger:
         logging.getLogger(noisy).setLevel(logging.WARNING)
     return logging.getLogger("bot")
 
+async def _post_init(application) -> None:
+    """Start background tasks once the PTB event loop is running."""
+    asyncio.create_task(cleanup_cache_task())
+
 def main() -> None:
     cfg = Config()
+    cfg.validate()
     log = _setup_logging(cfg.log_level)
     cfg.log_startup()
 
@@ -68,7 +73,13 @@ def main() -> None:
         write_timeout=180,
         connect_timeout=30,
     )
-    app = ApplicationBuilder().token(cfg.bot_token).request(request).build()
+    app = (
+        ApplicationBuilder()
+        .token(cfg.bot_token)
+        .request(request)
+        .post_init(_post_init)
+        .build()
+    )
 
     # Register handlers
     app.add_handler(CommandHandler("cancel", router.handle_cancel))
@@ -80,9 +91,6 @@ def main() -> None:
     )
     app.add_handler(CallbackQueryHandler(router.handle_callback))
     app.add_error_handler(error_handler)
-
-    # Start background tasks
-    asyncio.ensure_future(cleanup_cache_task())
 
     log.info("Polling started — waiting for messages.")
     app.run_polling(drop_pending_updates=True)

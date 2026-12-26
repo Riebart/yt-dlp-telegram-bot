@@ -6,10 +6,16 @@ from telegram.ext import ContextTypes
 from bot.config import Config
 from bot.classifier import OllamaClassifier
 from bot.handlers.base import BaseIntentHandler
-from bot.state import URL_CACHE, CANCELLATIONS, ACTIVE_PROCESSES
+from bot.state import URL_CACHE, CANCELLATIONS, ACTIVE_PROCESSES, USER_JOBS
 from bot.utils import terminate_process_group
 
 log = logging.getLogger("bot.router")
+
+EXPLICIT_VIDEO_INTENTS = {
+    "large_video_split",
+    "large_video_compress",
+    "large_video_auto",
+}
 
 class BotRouter:
     """
@@ -27,6 +33,9 @@ class BotRouter:
         self._classifier = classifier
         self._handlers   = handlers
         self._log        = log
+
+    def _is_authorized(self, chat_id: int) -> bool:
+        return not self._cfg.allowed_chat_ids or chat_id in self._cfg.allowed_chat_ids
 
     async def handle_message(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -47,11 +56,8 @@ class BotRouter:
             chat_id, msg_id, username, text[:120],
         )
 
-        # Clear any stale cancellation flags for this chat before processing a new request
-        CANCELLATIONS.discard(chat_id)
-
         # Auth
-        if self._cfg.allowed_chat_ids and chat_id not in self._cfg.allowed_chat_ids:
+        if not self._is_authorized(chat_id):
             self._log.warning("Unauthorised  chat_id=%s  user=%s", chat_id, username)
             await message.reply_text("⛔ You are not authorised to use this bot.")
             return
@@ -89,7 +95,8 @@ class BotRouter:
         # Dispatch
         handler = self._handlers.get(intent)
         if handler is not None:
-            await handler.handle(message, context, text)
+            override = intent if intent in EXPLICIT_VIDEO_INTENTS else None
+            await handler.handle(message, context, text, override_action=override)
         else:
             self._log.info("No handler for intent=%r — sending decline.", intent)
             await message.reply_text(decline_reply)
@@ -99,13 +106,17 @@ class BotRouter:
     ) -> None:
         """Terminate all active jobs for this chat."""
         message = update.message
-        if message is None: return
+        if message is None:
+            return
         chat_id = message.chat_id
+
+        if not self._is_authorized(chat_id):
+            self._log.warning("Unauthorised /cancel  chat_id=%s", chat_id)
+            await message.reply_text("⛔ You are not authorised to use this bot.")
+            return
 
         self._log.info("Global cancellation request received for chat %d", chat_id)
 
-        from bot.state import USER_JOBS, CANCELLATIONS, ACTIVE_PROCESSES
-        
         user_jobs = USER_JOBS.get(chat_id, set()).copy()
         if not user_jobs:
             await message.reply_text("ℹ️ No active tasks to cancel.")
@@ -115,7 +126,7 @@ class BotRouter:
         for job_id in user_jobs:
             # Flag for cancellation
             CANCELLATIONS.add(job_id)
-            
+
             # Kill processes for this job
             procs = ACTIVE_PROCESSES.get(job_id, set())
             for proc in list(procs):
@@ -123,7 +134,7 @@ class BotRouter:
                     terminate_process_group(proc.pid)
                 except Exception as e:
                     self._log.error("Error killing process %d for job %s: %s", proc.pid, job_id, e)
-            
+
             ACTIVE_PROCESSES.pop(job_id, None)
             count += 1
 
@@ -133,16 +144,41 @@ class BotRouter:
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         query = update.callback_query
-        if not query:
+        if not query or not query.message:
+            return
+
+        chat_id = query.message.chat_id
+        if not self._is_authorized(chat_id):
+            self._log.warning("Unauthorised callback  chat_id=%s", chat_id)
+            await query.answer("⛔ You are not authorised to use this bot.", show_alert=True)
             return
 
         await query.answer()
-        chat_id = query.message.chat_id
         data = query.data
         if not data or ":" not in data:
             return
 
         action, u_id = data.split(":", 1)
+
+        if action == "cn":
+            # Handle both report-menu cancellations (u_id in URL_CACHE)
+            # and active-job cancellations (u_id is job_id).
+            URL_CACHE.pop(u_id, None)
+            job_id = u_id
+            self._log.info("Targeted cancellation for job %s", job_id)
+            CANCELLATIONS.add(job_id)
+
+            procs = ACTIVE_PROCESSES.get(job_id, set())
+            for proc in list(procs):
+                try:
+                    terminate_process_group(proc.pid)
+                except Exception as e:
+                    self._log.error("Error killing process %d for job %s: %s", proc.pid, job_id, e)
+
+            ACTIVE_PROCESSES.pop(job_id, None)
+            await query.edit_message_text("❌ Action cancelled.")
+            return
+
         cached = URL_CACHE.get(u_id)
         if not cached:
             await query.edit_message_text("⚠️ This session has expired or the URL is no longer in cache.")
@@ -156,33 +192,11 @@ class BotRouter:
             "sp": "large_video_split",
         }
 
-        if action == "cn":
-            job_id = u_id
-            from bot.state import CANCELLATIONS, ACTIVE_PROCESSES
-            
-            self._log.info("Targeted cancellation for job %s", job_id)
-            CANCELLATIONS.add(job_id)
-            
-            procs = ACTIVE_PROCESSES.get(job_id, set())
-            for proc in list(procs):
-                try:
-                    terminate_process_group(proc.pid)
-                except Exception as e:
-                    self._log.error("Error killing process %d for job %s: %s", proc.pid, job_id, e)
-            
-            ACTIVE_PROCESSES.pop(job_id, None)
-            await query.edit_message_text("❌ Action cancelled.")
-            return
-
         intent = intent_map.get(action)
         handler = self._handlers.get(intent)
 
         if handler:
             URL_CACHE.pop(u_id, None)
-            # Flag that we are starting a fresh task
-            # Use the global CANCELLATIONS set
-            from bot.state import CANCELLATIONS as global_cancellations
-            global_cancellations.discard(chat_id)
             await query.edit_message_text(f"✅ Selected: `{intent}`\nProcessing: `{url}`", parse_mode="Markdown")
             await handler.handle(query.message, context, url, override_action=intent)
         else:

@@ -88,20 +88,11 @@ class DownloadIntentHandler(BaseIntentHandler):
                 prog_ctx = {"job_id": job_id, "chat_id": chat_id, "message_id": status_msg.message_id, "bot": context.bot}
 
                 # Pre-flight: Check if we should pivot to report before downloading
-                # Skip when called from a callback button (action already chosen)
+                # Skip when called from a callback button or explicit directive
                 loop = asyncio.get_running_loop()
                 if override_action is None:
-                    info_ok, info_err, info = await loop.run_in_executor(
-                        None, self._downloader.get_info_sync, url
-                    )
-                    
-                    if info_ok and self._report_handler:
-                        size_bytes = info.get("filesize", 0)
-                        if size_bytes > self._cfg.max_size_mb * 1_048_576:
-                            self._log.info("File size %.2f MiB exceeds limit. Pivoting to report for job %s.", 
-                                           size_bytes / 1_048_576, job_id)
-                            await self._report_handler.send_report(status_msg, url)
-                            return
+                    if not await self.run_preflight_check(url, status_msg, self._downloader, self._report_handler):
+                        return
 
                 try:
                     success, err_msg, info = await asyncio.wait_for(
@@ -241,7 +232,7 @@ class DownloadIntentHandler(BaseIntentHandler):
                                 self._cfg.audio_bps,
                                 None,
                                 ffmpeg_progress,
-                                chat_id,
+                                job_id,
                                 status_callback=ffmpeg_status,
                             ),
                         )
@@ -311,3 +302,4 @@ class DownloadIntentHandler(BaseIntentHandler):
                 await status_msg.delete()
         finally:
             USER_JOBS[chat_id].discard(job_id)
+            CANCELLATIONS.discard(job_id)
